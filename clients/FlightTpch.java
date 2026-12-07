@@ -50,6 +50,8 @@ public class FlightTpch {
         }
         List<String> summary = new ArrayList<>();
         summary.add("query\tstatus\trows\tchecksum\tcold_s\tmin_s\tmedian_s");
+        Path samples = out.resolve("repetitions.tsv");
+        Files.writeString(samples, "query\trepetition\tstatus\tstarted_unix_ms\telapsed_ns\trows\tsha256\terror_type\n");
         System.out.printf("%-6s %-6s %10s %-12s %8s %8s %8s%n", "query", "status", "rows", "checksum", "cold_s", "min_s", "median_s");
 
         try (Connection conn = DriverManager.getConnection(url, props)) {
@@ -67,18 +69,28 @@ public class FlightTpch {
                 }
                 List<Double> times = new ArrayList<>();
                 List<String> rows = null;
+                String firstChecksum = null;
                 String status = "ok";
                 for (int i = 0; i < reps; i++) {
+                    long unixStart = System.currentTimeMillis();
                     long t0 = System.nanoTime();
                     try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
                         List<String> r = readAll(rs);
-                        times.add((System.nanoTime() - t0) / 1e9);
+                        long elapsed = System.nanoTime() - t0;
+                        String digest = checksum(r);
+                        times.add(elapsed / 1e9);
+                        Files.writeString(samples, String.format(Locale.ROOT, "%s\t%d\tok\t%d\t%d\t%d\t%s\t\n",
+                                name, i + 1, unixStart, elapsed, r.size(), digest), java.nio.file.StandardOpenOption.APPEND);
                         if (rows == null) {
                             rows = r;
+                            firstChecksum = digest;
                         }
                     }
                     catch (Exception e) {
                         status = "FAIL";
+                        Files.writeString(samples, String.format(Locale.ROOT, "%s\t%d\tFAIL\t%d\t%d\t\t\t%s\n",
+                                name, i + 1, unixStart, System.nanoTime() - t0, e.getClass().getName()),
+                                java.nio.file.StandardOpenOption.APPEND);
                         String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                         java.io.StringWriter trace = new java.io.StringWriter();
                         e.printStackTrace(new java.io.PrintWriter(trace, true));
@@ -88,11 +100,7 @@ public class FlightTpch {
                     }
                 }
                 if (status.equals("ok")) {
-                    List<String> sorted = new ArrayList<>(rows);
-                    Collections.sort(sorted);
-                    String checksum = HexFormat.of().formatHex(
-                            MessageDigest.getInstance("SHA-256").digest(String.join("\n", sorted).getBytes(StandardCharsets.UTF_8)))
-                            .substring(0, 12);
+                    String checksum = firstChecksum.substring(0, 12);
                     Files.write(out.resolve(name + ".tsv"), rows);
                     double cold = times.get(0);
                     List<Double> warm = times.size() > 1 ? new ArrayList<>(times.subList(1, times.size())) : new ArrayList<>(times);
@@ -108,6 +116,14 @@ public class FlightTpch {
             }
         }
         Files.write(out.resolve("summary.tsv"), summary);
+    }
+
+    /** Hashes canonical rows without changing their order in the retained result. */
+    private static String checksum(List<String> rows) throws Exception {
+        List<String> sorted = new ArrayList<>(rows);
+        Collections.sort(sorted);
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(String.join("\n", sorted).getBytes(StandardCharsets.UTF_8)));
     }
 
     private static List<String> readAll(ResultSet rs) throws Exception {

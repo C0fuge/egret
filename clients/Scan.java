@@ -51,6 +51,7 @@ public class Scan {
             for (int r = 0; r < reps; r++) {
                 AtomicLong rows = new AtomicLong();
                 AtomicLong bytes = new AtomicLong();
+                AtomicLong batches = new AtomicLong();
                 AtomicLong errs = new AtomicLong();
                 AtomicLong endpoints = new AtomicLong();
                 List<Thread> ts = new ArrayList<>();
@@ -76,7 +77,7 @@ public class Scan {
                             for (FlightEndpoint ep : info.getEndpoints()) {
                                 Thread et = new Thread(() -> {
                                     try {
-                                        readEndpoint(al, c, host, port, ep, fco, rows, bytes);
+                                        readEndpoint(al, c, host, port, ep, fco, rows, bytes, batches);
                                     } catch (Exception e) {
                                         errs.incrementAndGet();
                                         System.err.println("scan " + tid + " endpoint: " + e.toString().replace('\n', ' '));
@@ -109,15 +110,20 @@ public class Scan {
                 for (long e : each) {
                     maxEach = Math.max(maxEach, e / 1e9);
                 }
-                System.out.printf(Locale.ROOT, "scan conc=%d rep=%d wall=%.2f rows=%d mb=%.0f rows_per_s=%.0f mb_per_s=%.1f slowest=%.2f endpoints=%d errors=%d%n",
-                        conc, r, s, rows.get(), mb, rows.get() / s, mb / s, maxEach, endpoints.get(), errs.get());
+                System.out.printf(Locale.ROOT, "scan conc=%d rep=%d wall=%.2f rows=%d mb=%.0f rows_per_s=%.0f mb_per_s=%.1f slowest=%.2f endpoints=%d errors=%d bytes=%d batches=%d%n",
+                        conc, r, s, rows.get(), mb, rows.get() / s, mb / s, maxEach, endpoints.get(), errs.get(), bytes.get(), batches.get());
+                if ("1".equals(System.getenv("EGRET_FULL_COMPARE"))) {
+                    for (int tid = 0; tid < conc; tid++) {
+                        System.out.printf(Locale.ROOT, "scan_sample rep=%d client=%d elapsed_ns=%d%n", r, tid, each[tid]);
+                    }
+                }
             }
         }
         System.exit(0);
     }
 
     static void readEndpoint(BufferAllocator al, FlightClient c, String host, int port, FlightEndpoint ep, CallOption[] co,
-                             AtomicLong rows, AtomicLong bytes) throws Exception {
+                             AtomicLong rows, AtomicLong bytes, AtomicLong batches) throws Exception {
         FlightClient rc = c;
         FlightClient other = null;
         if (!ep.getLocations().isEmpty()) {
@@ -130,6 +136,7 @@ public class Scan {
         try (FlightStream s = rc.getStream(ep.getTicket(), co)) {
             VectorSchemaRoot vr = s.getRoot();
             while (s.next()) {
+                batches.incrementAndGet();
                 rows.addAndGet(vr.getRowCount());
                 long b = 0;
                 for (FieldVector v : vr.getFieldVectors()) {

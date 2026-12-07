@@ -45,7 +45,30 @@ def tpch_summary(d):
     return {r["query"]: r for r in csv.DictReader(open(p), delimiter="\t")}
 
 
-def side_round(d, ref):
+def check_adbc_repetitions(path, reference, repetitions):
+    """Validate all executions against the reference before comparing timings."""
+    expected = {(query, repetition) for query in reference for repetition in range(1, repetitions + 1)}
+    if len(reference) != 22 or not os.path.isfile(path):
+        return "missing 22-query reference or repetition evidence"
+    seen = set()
+    with open(path) as samples:
+        for line in samples:
+            row = json.loads(line)
+            query, repetition = row["query"], row["repetition"]
+            identity = query, repetition
+            if identity not in expected or identity in seen:
+                return f"unexpected repetition {query}/{repetition}"
+            seen.add(identity)
+            answer = reference[query]
+            if (row["status"] != "ok" or str(row["rows"]) != answer["rows"]
+                    or row["sha256"][:12] != answer["checksum"]):
+                return f"failed or wrong answer {query}/{repetition}"
+    if seen != expected:
+        return f"{len(seen)}/{len(expected)} executions recorded"
+    return None
+
+
+def side_round(d, ref, full=False):
     txt = open(os.path.join(d, "result.txt")).read() if os.path.exists(os.path.join(d, "result.txt")) else ""
     r = {"fail": collections.defaultdict(list), "val": {}}
     if "START FAILED" in txt or "SERVER DIED" in txt:
@@ -80,15 +103,20 @@ def side_round(d, ref):
                 r["fail"][n].append("wrong " + ",".join(wrong))
             if failed:
                 r["fail"][n].append("failed " + ",".join(failed))
+        if full:
+            reason = check_adbc_repetitions(os.path.join(d, n, "repetitions.jsonl"),
+                                            ref.get(n, {}), 2 if n == "adbc10" else 3)
+            if reason:
+                r["fail"][n].append(reason)
         r["val"][n] = sum(float(x["median_s"]) for x in s.values() if x["status"] == "ok") if not bad else None
     for m in re.finditer(r"^scan conc=(\d+) .*?rows=(\d+) mb=\d+ rows_per_s=\d+ mb_per_s=([\d.]+).*?errors=(\d+)", txt, re.M):
         r["val"][f"scan{m.group(1)}"] = float(m.group(3))
-        if int(m.group(4)) or int(m.group(2)) % 59986052:
+        if int(m.group(4)) or int(m.group(2)) != int(m.group(1)) * 59986052:
             r["fail"][f"scan{m.group(1)}"].append(f"rows={m.group(2)} errors={m.group(4)}")
     m = re.search(r"^adbcscan wall=[\d.]+ rows=(\d+) .*?mb_per_s=([\d.]+) errors=(\d+)", txt, re.M)
     if m:
         r["val"]["adbcscan"] = float(m.group(2))
-        if int(m.group(3)) or int(m.group(1)) % 59986052:
+        if int(m.group(3)) or int(m.group(1)) != 59986052:
             r["fail"]["adbcscan"].append(f"rows={m.group(1)} errors={m.group(3)}")
     mp = os.path.join(d, "mem.txt")
     hw = [int(x) for x in re.findall(r"hwm=(\d+)", open(mp).read())] if os.path.exists(mp) else []
@@ -121,7 +149,13 @@ def main():
     for job in sorted(glob.glob(os.path.join(src, "*"))):
         meta = json.load(open(os.path.join(job, "job.json"))) if os.path.exists(os.path.join(job, "job.json")) else {"variant": os.path.basename(job)}
         ref = {n: tpch_summary(os.path.join(job, "ref", n)) or {} for n in ("adbc1", "adbc10")}
-        sides = {s: [side_round(d, ref) for d in sorted(glob.glob(os.path.join(job, s, "r*")))] for s in "AB"}
+        full = meta.get("variant", "").startswith("three-way-")
+        if full:
+            rounds = range(1, int(meta["rounds"]) + 1)
+            sides = {s: [side_round(os.path.join(job, s, f"r{r}"), ref, full=True)
+                         for r in rounds] for s in "AB"}
+        else:
+            sides = {s: [side_round(d, ref) for d in sorted(glob.glob(os.path.join(job, s, "r*")))] for s in "AB"}
         jobs.append((os.path.basename(job), meta, sides))
     # small-query reference answers: most common per-class sums over all sides and rounds of the run
     votes = collections.defaultdict(collections.Counter)
@@ -140,7 +174,7 @@ def main():
                     if wrong:
                         r["fail"][f"small-{cl}{c}"].append("answers differ: " + ",".join(sorted(wrong)))
 
-    def agg(rs):
+    def agg(rs, full=False):
         fails = collections.defaultdict(set)
         for r in rs:
             for k, v in r["fail"].items():
@@ -148,7 +182,7 @@ def main():
         out = {}
         for key, _, _, wl in METRICS:
             xs = [r["val"].get(key) for r in rs]
-            if wl in fails or "server" in fails and all(x is None for x in xs):
+            if wl in fails or full and any(x is None for x in xs) or "server" in fails and all(x is None for x in xs):
                 out[key] = None
             else:
                 xs = [x for x in xs if x is not None]
@@ -156,7 +190,7 @@ def main():
         return out, fails
 
     lines = [f"# {title}", "",
-             "Each job: server A and server B on the same GitHub runner, alternating rounds (A B, B A, A B); same TPC-H Parquet",
+             "Each pair uses one GitHub runner with both servers in the recorded job order and the same TPC-H Parquet",
              "data dir and same schema-qualified queries for both. Ratio = B / A of the medians over rounds: times < 1 = B faster;",
              "scan MB/s > 1 = B faster. **n/a** = not measured, or the server failed that workload's correctness gate",
              "(wrong or failed answers, errors): such a value is never ranked. TPC-H answers are checked per query against",
@@ -165,7 +199,8 @@ def main():
              "|" + "---|" * (7 + len(OVERVIEW))]
     detail, rows_csv = [], []
     for jid, meta, sides in jobs:
-        (a, fa), (b, fb) = agg(sides["A"]), agg(sides["B"])
+        full = meta.get("variant", "").startswith("three-way-")
+        (a, fa), (b, fb) = agg(sides["A"], full), agg(sides["B"], full)
         sa = f"{meta.get('name_a') or meta.get('server_a', '')} `{meta.get('flags_a', '') or '-'}`"
         sb = f"{meta.get('name_b') or meta.get('server_b', '')} `{meta.get('flags_b', '') or '-'}`"
         dq = "; ".join(f"{s}: " + ", ".join(f"{k} ({'; '.join(sorted(v))})" for k, v in sorted(f.items())) for s, f in (("A", fa), ("B", fb)) if f) or "none"

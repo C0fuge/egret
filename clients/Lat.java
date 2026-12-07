@@ -23,8 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * classes (metadata tables/schemas, point orders/lineitem, LIMIT 10 without and with ORDER BY, filtered count, prepared point query reused).
  * Keys are deterministic per (thread, round), so the row/value sums per class are comparable between server variants.
  * CSV: client,conc,class,thread,round,lat_ms,rows,val,ok
- * Closed-loop load mode (LOAD_DURATION_S > 0): every thread runs rounds back to back for LOAD_WARMUP_S (not recorded) and then
- * LOAD_DURATION_S seconds (recorded; qps = recorded queries / LOAD_DURATION_S); <rounds> is ignored.
+ * Closed-loop load mode records the measured rounds in the main CSV and all phases in a sibling CSV.
  */
 public class Lat {
     static final String[] ALL_CLASSES = {"meta_tables", "meta_schemas", "point_orders", "point_lineitem", "limit10", "limit10_ob", "count_filter", "prep_point"};
@@ -34,6 +33,7 @@ public class Lat {
 
     static final double WARMUP_S = Double.parseDouble(System.getenv().getOrDefault("LOAD_WARMUP_S", "0"));
     static final double DURATION_S = Double.parseDouble(System.getenv().getOrDefault("LOAD_DURATION_S", "0"));
+    static final String HEADER = "client,conc,class,thread,round,lat_ms,rows,val,ok";
 
     static long orderKey(long seed) {
         long r = 1 + Math.floorMod(seed * 2654435761L + 12345L, 14_999_999L);
@@ -52,6 +52,7 @@ public class Lat {
         Path out = Path.of(a[3]);
         int fetch = a.length > 4 ? Integer.parseInt(a[4]) : 0;
         List<String> lines = Collections.synchronizedList(new ArrayList<>());
+        List<String> allSamples = Collections.synchronizedList(new ArrayList<>());
         CountDownLatch ready = new CountDownLatch(conc);
         CountDownLatch go = new CountDownLatch(1);
         AtomicInteger errors = new AtomicInteger();
@@ -62,7 +63,7 @@ public class Lat {
             Thread th = new Thread(() -> {
                 try (Connection c = DriverManager.getConnection(url)) {
                     PreparedStatement ps = !List.of(CLASSES).contains("prep_point") ? null : c.prepareStatement("SELECT o_orderkey, o_totalprice FROM tpch.orders WHERE o_orderkey = ?");
-                    round(c, ps, tid, -1, conc, fetch, null, errors); // warm-up
+                    round(c, ps, tid, -1, conc, fetch, null, allSamples, "connection-warmup", errors);
                     ready.countDown();
                     go.await();
                     if (DURATION_S > 0) {
@@ -70,11 +71,12 @@ public class Lat {
                         AtomicInteger warmErrors = new AtomicInteger();
                         for (int r = 0; System.nanoTime() < end; r++) {
                             boolean rec = System.nanoTime() >= warmEnd;
-                            round(c, ps, tid, r, conc, fetch, rec ? lines : null, rec ? errors : warmErrors);
+                            round(c, ps, tid, r, conc, fetch, rec ? lines : null, allSamples,
+                                    rec ? "measured" : "warmup", rec ? errors : warmErrors);
                         }
                     } else {
                         for (int r = 0; r < rounds; r++) {
-                            round(c, ps, tid, r, conc, fetch, lines, errors);
+                            round(c, ps, tid, r, conc, fetch, lines, allSamples, "measured", errors);
                         }
                     }
                     if (ps != null) {
@@ -98,9 +100,15 @@ public class Lat {
         wall[1] = System.nanoTime();
         double secs = DURATION_S > 0 ? DURATION_S : (wall[1] - wall[0]) / 1e9;
         try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(out))) {
-            w.println("client,conc,class,thread,round,lat_ms,rows,val,ok");
+            w.println(HEADER);
             for (String l : lines) {
                 w.println(l);
+            }
+        }
+        try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(Path.of(out + ".all.csv")))) {
+            w.println("phase,finished_unix_ms," + HEADER);
+            for (String sample : allSamples) {
+                w.println(sample);
             }
         }
         System.out.printf(Locale.ROOT, "jdbc conc=%d rounds=%d queries=%d wall=%.2fs qps=%.1f errors=%d%n", conc, rounds, lines.size(), secs,
@@ -108,7 +116,8 @@ public class Lat {
         System.exit(0);
     }
 
-    static void round(Connection c, PreparedStatement ps, int tid, int r, int conc, int fetch, List<String> lines, AtomicInteger errors) {
+    static void round(Connection c, PreparedStatement ps, int tid, int r, int conc, int fetch, List<String> lines,
+                      List<String> samples, String phase, AtomicInteger errors) {
         long seed = tid * 100_003L + r + 7;
         for (int k = 0; k < CLASSES.length; k++) {
             String cls = CLASSES[(k + tid) % CLASSES.length];
@@ -174,8 +183,11 @@ public class Lat {
                 System.err.println(cls + " t" + tid + " r" + r + ": " + e.toString().replace('\n', ' '));
             }
             double ms = (System.nanoTime() - t0) / 1e6;
+            String sample = String.format(Locale.ROOT, "jdbc,%d,%s,%d,%d,%.3f,%d,%.2f,%d",
+                    conc, cls, tid, r, ms, rows, val, ok ? 1 : 0);
+            samples.add(phase + "," + System.currentTimeMillis() + "," + sample);
             if (lines != null) {
-                lines.add(String.format(Locale.ROOT, "jdbc,%d,%s,%d,%d,%.3f,%d,%.2f,%d", conc, cls, tid, r, ms, rows, val, ok ? 1 : 0));
+                lines.add(sample);
             }
         }
     }

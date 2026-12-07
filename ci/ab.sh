@@ -25,14 +25,34 @@ SERVER_C=${SERVER_C:-}; FLAGS_C=${FLAGS_C:-}
 QUERIES=${QUERIES:-$HERE/queries/tpch}; UPDUCK=${UPDUCK:-$ASSETS/duckdb-upstream}
 # Scan.java needs the Arrow Flight client classes: any kestrel server jar
 for x in $SERVER_A $SERVER_B $SERVER_C; do case $x in upstream|up-*) continue;; esac; [ -f "$ASSETS/srv/$x/server.jar" ] && SRV=$ASSETS/srv/$x; done
-SRV_IMAGE=eclipse-temurin:21-jre; CPU_CL=2,3
+SRV_IMAGE=${EGRET_SERVER_IMAGE:-eclipse-temurin:21-jre}; CPU_CL=2,3
 LIMITS=(--cpus=2 --cpuset-cpus=0,1 --memory=6g --memory-swap=6g)
 PY=/venv/bin/python; LOAD_CLASSES=${LOAD_CLASSES:-point_orders,point_lineitem,count_filter}; pids=()
 S3_KEY="ci$(openssl rand -hex 8)"; S3_SECRET="$(openssl rand -hex 24)"
 # gizmo (GizmoSQL, setup-compare.sh): login of the job (GizmoSQL always requires one); its init SQL (with the S3 key) is
 # written outside OUT (OUT is uploaded) and a copy without the secret is kept in OUT/<side>/r<N>/gizmo-init.sql
 GZ_USER=gizmosql_user; GZ_PASS="p$(openssl rand -hex 16)"; GZDIR=$(mktemp -d); GZHOME=${GZHOME:-$ASSETS/duckdb-gizmo}
-mkdir -p "$OUT"; log() { echo "== $(date -u +%T) $*" | tee -a "$OUT/job.log"; }
+mkdir -p "$OUT"
+TLS_DIR="$OUT/tls"
+OBS_MOUNT=() OBS_JVM=() CLIENT_TLS_MOUNT=()
+HDFS_ENV=() HDFS_JVM=() UP_HDFS_ENV=() UP_HDFS_JVM=()
+APP_CLASSPATH=/app/server.jar:/app/libs/*
+if [[ $STORAGE == hdfs ]]; then
+  : "${EGRET_HDFS_CONF:?}" "${EGRET_HDFS_URI:?}"
+  HDFS_ENV=(-v "$EGRET_HDFS_CONF":/conf:ro -e LIBHDFS3_CONF=/conf/hdfs-site.xml -e HADOOP_CONF_DIR=/conf
+    -e DUCKDB_ALLOW_UNSIGNED_EXTENSIONS=true)
+  APP_CLASSPATH="/conf:$APP_CLASSPATH"
+  extension=/duckhome/.duckdb/extensions/v1.5.6/linux_amd64/hadoopfs.duckdb_extension
+  UP_HDFS_ENV=(-e DUCKDB_HDFS_EXTENSION="$extension")
+  UP_HDFS_JVM=(-DduckDbHdfsExtension="$extension" -Darrowflight.duckdb.hdfs.extension="$extension")
+fi
+# shellcheck source=ci/compare-observe.sh
+source "$HERE/ci/compare-observe.sh"
+if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+  observe_init || exit 1
+  CLIENT_TLS_MOUNT=(-v "$TLS_DIR":"$TLS_DIR":ro)
+fi
+log() { echo "== $(date -u +%T) $*" | tee -a "$OUT/job.log"; }
 
 # client container: JDK 21 + the same ADBC / pyarrow / duckdb versions as the host venv, host paths mounted 1:1
 # (python:3.12-slim + the Temurin 21 JDK of the eclipse-temurin image; build log kept in OUT/client-build.log)
@@ -43,32 +63,33 @@ ENV JAVA_HOME=/opt/java/openjdk PATH=/opt/java/openjdk/bin:$PATH
 RUN python -m venv /venv && /venv/bin/pip install -q --no-cache-dir adbc-driver-flightsql==1.12.0 pyarrow==26.0.0 duckdb==1.4.1 \
  && java -version && /venv/bin/python -c "import adbc_driver_flightsql, pyarrow, duckdb"
 DOCKERFILE
-docker rm -f client > /dev/null 2>&1
-docker run -d --name client --network host --cpuset-cpus=$CPU_CL --memory=6g --memory-swap=6g --user "$(id -u):$(id -g)" -e HOME=/tmp -e LANG=C.UTF-8 \
-  -v "$HERE":"$HERE":ro -v "$ASSETS":"$ASSETS":ro -v "$DATA":"$DATA":ro -v "$OUT":"$OUT" egret-client sleep infinity > /dev/null || exit 1
-cl() { docker exec -e SMALL_CLASSES="${SMALL_CLASSES:-}" -e FLIGHT_COMPRESSION="${CL_COMP:-}" -e FLIGHT_TOKEN="${CL_TOKEN:-}" -e FLIGHT_CA="${CL_CA:-}" \
+owned_remove client > /dev/null 2>&1
+owned_run -d --name client --network host --cpuset-cpus=$CPU_CL --memory=6g --memory-swap=6g --user "$(id -u):$(id -g)" -e HOME=/tmp -e LANG=C.UTF-8 \
+  -v "$HERE":"$HERE":ro -v "$ASSETS":"$ASSETS":ro -v "$DATA":"$DATA":ro -v "$OUT":"$OUT" "${CLIENT_TLS_MOUNT[@]}" egret-client sleep infinity > /dev/null || exit 1
+cl() { docker exec -e EGRET_FULL_COMPARE="${EGRET_FULL_COMPARE:-0}" -e SMALL_CLASSES="${SMALL_CLASSES:-}" -e FLIGHT_COMPRESSION="${CL_COMP:-}" -e FLIGHT_TOKEN="${CL_TOKEN:-}" -e FLIGHT_CA="${CL_CA:-}" \
   -e FLIGHT_USER="${CL_USER:-}" -e FLIGHT_PASSWORD="${CL_PASS:-}" client "$@"; }
 # secured connection (Report 2, ours only): the word TLS in a side's flags starts the server with a self-signed TLS
 # certificate and a bearer token (FLIGHT_TLS_CERT / FLIGHT_TLS_KEY / FLIGHT_BEARER_TOKEN, no FLIGHT_ALLOW_INSECURE);
 # every client of that side then connects with grpc+tls:// and the token (JDBC: useEncryption=true, token, tlsRootCerts)
-mkdir -p "$OUT/tls"; TOKEN="t$(openssl rand -hex 16)"
+mkdir -p "$TLS_DIR" "$OUT/tls"; TOKEN="t$(openssl rand -hex 16)"
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
-  -keyout "$OUT/tls/key.pem" -out "$OUT/tls/cert.pem" > "$OUT/tls/openssl.log" 2>&1
-chmod 644 "$OUT/tls/key.pem"
+  -keyout "$TLS_DIR/key.pem" -out "$TLS_DIR/cert.pem" > "$OUT/tls/openssl.log" 2>&1
+chmod 644 "$TLS_DIR/key.pem"
 ADBC_URI=grpc://localhost:32010; JDBC_URI="jdbc:arrow-flight-sql://localhost:32010/?useEncryption=false"; SECURE=
 docker version --format 'docker {{.Server.Version}}' > "$OUT/containers.txt"
 { echo "server image: $SRV_IMAGE limits: ${LIMITS[*]}"; echo "client cpuset: $CPU_CL"; docker image inspect -f '{{.Id}}' $SRV_IMAGE 2>/dev/null; } >> "$OUT/containers.txt"
 
 if [ "$STORAGE" = s3 ]; then
   # rclone serves DATA over the S3 API: directory DATA/<layout> = bucket <layout>
-  docker rm -f s3 >/dev/null 2>&1
-  docker run -d --name s3 --network host --cpuset-cpus=$CPU_CL -v "$DATA":/data:ro rclone/rclone:1.68.2 \
+  owned_remove s3 >/dev/null 2>&1
+  owned_run -d --name s3 --network host --cpuset-cpus=$CPU_CL -v "$DATA":/data:ro rclone/rclone:1.68.2 \
     serve s3 /data --addr 127.0.0.1:9000 --auth-key "$S3_KEY,$S3_SECRET" >/dev/null
   sleep 3
 fi
 
 data_dir() {  # data_dir <layout> <sf1|sf10>; upstream lists S3 through the Hadoop s3a filesystem (its S3Settings)
-  if [ "${SERVER:-}" = gizmo ]; then [ "$STORAGE" = s3 ] && echo "s3://$1/$2" || echo "/data/$1/$2"
+  if [ "$STORAGE" = hdfs ]; then echo "${EGRET_HDFS_URI%/}/$2"
+  elif [ "${SERVER:-}" = gizmo ]; then [ "$STORAGE" = s3 ] && echo "s3://$1/$2" || echo "/data/$1/$2"
   elif [ "$STORAGE" != s3 ]; then echo "file:///data/$1/$2"
   elif [ "${SERVER#up-}" != "${SERVER:-}" ]; then echo "s3a://$1/$2"; else echo "s3://$1/$2"; fi
 }
@@ -76,15 +97,18 @@ data_dir() {  # data_dir <layout> <sf1|sf10>; upstream lists S3 through the Hado
 start_server() {  # start_server <dataDir> <flags...>; server of the current side: $SERVER (empty = legacy $ASSETS/server)
   local dd=$1; shift
   docker inspect -f 'container exit={{.State.ExitCode}} oom={{.State.OOMKilled}} finished={{.State.FinishedAt}}' flight >> "$O/container.txt" 2>/dev/null
-  docker rm -f flight >/dev/null 2>&1
+  owned_remove flight >/dev/null 2>&1
   local t0=$(( $(date +%s%N) / 1000000 ))
+  local -a OBS_MOUNT=() OBS_JVM=()
+  [[ ${EGRET_FULL_COMPARE:-0} == 1 ]] && observe_instance flight
   local env=(-e LANG=C.UTF-8 -e MALLOC_ARENA_MAX=4 -e FLIGHT_ALLOW_INSECURE=true -e FLIGHT_S3_ACCESS_KEY="$S3_KEY" -e FLIGHT_S3_SECRET_KEY="$S3_SECRET")
   [ -n "$SECURE" ] && env=(-e LANG=C.UTF-8 -e MALLOC_ARENA_MAX=4 -e FLIGHT_S3_ACCESS_KEY="$S3_KEY" -e FLIGHT_S3_SECRET_KEY="$S3_SECRET"
-    -e FLIGHT_TLS_CERT=/tls/cert.pem -e FLIGHT_TLS_KEY=/tls/key.pem -e FLIGHT_BEARER_TOKEN="$TOKEN" -v "$OUT/tls":/tls:ro)
+    -e FLIGHT_TLS_CERT=/tls/cert.pem -e FLIGHT_TLS_KEY=/tls/key.pem -e FLIGHT_BEARER_TOKEN="$TOKEN" -v "$TLS_DIR":/tls:ro)
   local common=(-Darrow.enable_unsafe_memory_access=true -DmetricsEnabled=false -Dhazelcast.phone.home.enabled=false
     -DnumServers=1 -Xmx3g -XX:MaxDirectMemorySize=2g -DdataDir="$dd")
-  local args=(-cp "/app/server.jar:/app/libs/*" pro.surpin.data.arrowflight.server.HadoopArrowFlightServer
+  local args=(-cp "$APP_CLASSPATH" pro.surpin.data.arrowflight.server.HadoopArrowFlightServer
     --port 32010 --localhost localhost --hosts 127.0.0.1)
+  [[ ${EGRET_FULL_COMPARE:-0} == 1 ]] && args+=(--data-dir "$dd")
   if [ "${SERVER:-}" = gizmo ]; then
     # GizmoSQL (DuckDB backend, in-memory database, setup-compare.sh): schema tpch = views over the job's Parquet files,
     # created by its init SQL at start; S3 via DuckDB httpfs + a secret for the local S3 endpoint. Own DuckDB home (it
@@ -97,31 +121,31 @@ start_server() {  # start_server <dataDir> <flags...>; server of the current sid
         echo "CREATE OR REPLACE VIEW tpch.$t AS SELECT * FROM read_parquet('$dd/tpch/$t/*.parquet');"; done
     } > "$GZDIR/init.sql"
     grep -v SECRET "$GZDIR/init.sql" > "$O/gizmo-init.sql"
-    docker run -d --name flight --network host "${LIMITS[@]}" -e LANG=C.UTF-8 -e HOME=/duckhome \
+    owned_run -d --name flight --network host "${LIMITS[@]}" -e LANG=C.UTF-8 -e HOME=/duckhome \
       -e GIZMOSQL_USERNAME="$GZ_USER" -e GIZMOSQL_PASSWORD="$GZ_PASS" \
-      -v "$ASSETS/srv/gizmo":/app:ro -v "$GZHOME":/duckhome/.duckdb -v "$GZDIR":/init:ro -v "$DATA":/data:ro -w /tmp $SRV_IMAGE \
+      -v "$ASSETS/srv/gizmo":/app:ro -v "$GZHOME":/duckhome/.duckdb -v "$GZDIR":/init:ro -v "$DATA":/data:ro -w /tmp "${OBS_MOUNT[@]}" $SRV_IMAGE \
       /app/gizmosql_server --backend duckdb --port 32010 --init-sql-commands-file /init/init.sql "$@" >/dev/null
   elif [ "${SERVER:-}" = upstream ] || [ "${SERVER#up-}" != "${SERVER:-}" ]; then
     # upstream: JVM options of its docker/bin/entrypoint.sh; DuckDB home with the official httpfs 1.5.6; S3 via FLIGHT_S3_*
-    docker run -d --name flight --network host "${LIMITS[@]}" "${env[@]}" -e HOME=/duckhome \
+    owned_run -d --name flight --network host "${LIMITS[@]}" "${env[@]}" "${HDFS_ENV[@]}" "${UP_HDFS_ENV[@]}" -e HOME=/duckhome \
       -e FLIGHT_S3_ENDPOINT=http://127.0.0.1:9000 -e FLIGHT_S3_PATH_STYLE=true -e FLIGHT_S3_REGION=us-east-1 \
-      -v "$ASSETS/srv/$SERVER":/app:ro -v "$UPDUCK":/duckhome/.duckdb -v "$DATA":/data:ro -w /tmp $SRV_IMAGE \
-      java --add-modules java.se,jdk.httpserver --add-exports java.base/jdk.internal.ref=ALL-UNNAMED \
+      -v "$ASSETS/srv/$SERVER":/app:ro -v "$UPDUCK":/duckhome/.duckdb -v "$DATA":/data:ro -w /tmp "${OBS_MOUNT[@]}" $SRV_IMAGE \
+      java "${OBS_JVM[@]}" --add-modules java.se,jdk.httpserver --add-exports java.base/jdk.internal.ref=ALL-UNNAMED \
         --add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
         --add-opens java.management/sun.management=ALL-UNNAMED --add-opens jdk.management/com.sun.management.internal=ALL-UNNAMED \
-        -Dio.netty.tryReflectionSetAccessible=true "${common[@]}" "$@" "${args[@]}" >/dev/null
+        -Dio.netty.tryReflectionSetAccessible=true "${common[@]}" "${UP_HDFS_JVM[@]}" "$@" "${args[@]}" >/dev/null
   elif [ -n "${SERVER:-}" ]; then
     # kestrel pre-release with the DuckDB 1.5.6 extension set
-    docker run -d --name flight --network host "${LIMITS[@]}" "${env[@]}" \
-      -v "$ASSETS/srv/$SERVER":/app:ro -v "$ASSETS/duckdb156":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp $SRV_IMAGE \
-      java --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
+    owned_run -d --name flight --network host "${LIMITS[@]}" "${env[@]}" "${HDFS_ENV[@]}" \
+      -v "$ASSETS/srv/$SERVER":/app:ro -v "$ASSETS/duckdb156":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp "${OBS_MOUNT[@]}" $SRV_IMAGE \
+      java "${OBS_JVM[@]}" --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
         -Darrowflight.plugins.dir=/app/plugins -Darrowflight.duckdb.extensionDir=/ext/duckdb-home/extensions -DduckDbAllowUnsignedExtensions=true \
         -Ds3Endpoint=http://127.0.0.1:9000 -Ds3UrlStyle=path -Ds3Region=us-east-1 "${common[@]}" "$@" "${args[@]}" >/dev/null
   else
-    docker run -d --name flight --network host "${LIMITS[@]}" \
+    owned_run -d --name flight --network host "${LIMITS[@]}" \
       -e LANG=C.UTF-8 -e MALLOC_ARENA_MAX=4 -e FLIGHT_ALLOW_INSECURE=true -e FLIGHT_S3_ACCESS_KEY="$S3_KEY" -e FLIGHT_S3_SECRET_KEY="$S3_SECRET" \
-      -v "$SRV":/app:ro -v "$ASSETS/duckdb":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp $SRV_IMAGE \
-      java --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
+      -v "$SRV":/app:ro -v "$ASSETS/duckdb":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp "${OBS_MOUNT[@]}" $SRV_IMAGE \
+      java "${OBS_JVM[@]}" --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
         -Darrow.enable_unsafe_memory_access=true -DmetricsEnabled=false -Dhazelcast.phone.home.enabled=false \
         -Darrowflight.plugins.dir=/app/plugins -Darrowflight.duckdb.extensionDir=/ext/duckdb-home/extensions \
         -DduckDbHttpfsExtension=/ext/duckdb-home/extensions/v1.4.5/linux_amd64/httpfs.duckdb_extension \
@@ -141,7 +165,12 @@ start_server() {  # start_server <dataDir> <flags...>; server of the current sid
     fi
     [ "$(docker inspect -f '{{.State.Running}}' flight)" = true ] || break; sleep 0.2
   done
-  docker logs flight 2>&1 | tail -30; return 1
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+    owned_remove flight
+  else
+    docker logs flight 2>&1 | tail -30
+  fi
+  return 1
 }
 mem() {  # RSS / peak RSS / threads / CPU ticks of the server process; JVM heap, GC and direct memory via jcmd
   echo "$1 $(docker exec flight sh -c 'echo rss=$(awk "/VmRSS/{print int(\$2/1024)}" /proc/1/status) hwm=$(awk "/VmHWM/{print int(\$2/1024)}" /proc/1/status) threads=$(awk "/Threads/{print \$2}" /proc/1/status) utime=$(cut -d" " -f14 /proc/1/stat) stime=$(cut -d" " -f15 /proc/1/stat)' 2>/dev/null || echo rss=NA hwm=NA)" >> "$O/mem.txt"
@@ -150,7 +179,7 @@ mem() {  # RSS / peak RSS / threads / CPU ticks of the server process; JVM heap,
   docker inspect -f "$1 oom={{.State.OOMKilled}} running={{.State.Running}}" flight >> "$O/container.txt" 2>/dev/null
 }
 firstq() {  # first query after start (ADBC connect + SELECT version()), DuckDB version
-  cl env PYTHONPATH="$HERE/clients" $PY -W ignore -c 'import sys, time, flightconn, adbc_driver_flightsql as a, adbc_driver_flightsql.dbapi as d
+  cl env PYTHONPATH="$HERE/clients" timeout 120 $PY -W ignore -c 'import sys, time, flightconn, adbc_driver_flightsql as a, adbc_driver_flightsql.dbapi as d
 t0 = time.perf_counter(); c = d.connect(sys.argv[1], db_kwargs=flightconn.db_kwargs()); cur = c.cursor()
 try:
     cur.execute("SELECT version()"); v = cur.fetchall()[0][0]
@@ -169,17 +198,23 @@ cpuloop() {  # cpuloop <file> <stopfile>: server process CPU ticks (utime stime,
 cluster_node() {  # cluster_node <i> <dataDir> <flags...>: kestrel node i of a 3-node cluster on this runner (Flight 3200<9+i>,
   # Hazelcast 570<i>); container "flight" for node 1, flight2 / flight3; each node 2 CPUs on cpus 0,1 and 4 GB (3 x 6 GB would not fit)
   local i=$1 dd=$2 n=flight; shift 2; [ "$i" = 1 ] || n=flight$i
-  docker rm -f $n > /dev/null 2>&1
-  docker run -d --name $n --network host --cpus=2 --cpuset-cpus=0,1 --memory=4g --memory-swap=4g \
+  owned_remove "$n" > /dev/null 2>&1
+  local -a OBS_MOUNT=() OBS_JVM=()
+  local -a data_arg=()
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+    observe_instance "$n"
+    data_arg=(--data-dir "$dd")
+  fi
+  owned_run -d --name $n --network host --cpus=2 --cpuset-cpus=0,1 --memory=4g --memory-swap=4g \
     -e LANG=C.UTF-8 -e MALLOC_ARENA_MAX=4 -e FLIGHT_ALLOW_INSECURE=true -e FLIGHT_S3_ACCESS_KEY="$S3_KEY" -e FLIGHT_S3_SECRET_KEY="$S3_SECRET" \
-    -v "$ASSETS/srv/$SERVER":/app:ro -v "$ASSETS/duckdb156":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp $SRV_IMAGE \
-    java --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
+    -v "$ASSETS/srv/$SERVER":/app:ro -v "$ASSETS/duckdb156":/ext/duckdb-home:ro -v "$DATA":/data:ro -w /tmp "${OBS_MOUNT[@]}" $SRV_IMAGE \
+    java "${OBS_JVM[@]}" --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED \
       -Darrowflight.plugins.dir=/app/plugins -Darrowflight.duckdb.extensionDir=/ext/duckdb-home/extensions -DduckDbAllowUnsignedExtensions=true \
       -Ds3Endpoint=http://127.0.0.1:9000 -Ds3UrlStyle=path -Ds3Region=us-east-1 \
       -Darrow.enable_unsafe_memory_access=true -DmetricsEnabled=false -Dhazelcast.phone.home.enabled=false \
       -DnumServers=3 -Xmx2g -XX:MaxDirectMemorySize=1g -DdataDir="$dd" "$@" \
       -cp "/app/server.jar:/app/libs/*" pro.surpin.data.arrowflight.server.HadoopArrowFlightServer \
-      --port $((32009 + i)) --localhost localhost --hazelcast-port $((5700 + i)) --hosts 127.0.0.1:5701,127.0.0.1:5702,127.0.0.1:5703 > /dev/null
+      --port $((32009 + i)) --localhost localhost --hazelcast-port $((5700 + i)) --hosts 127.0.0.1:5701,127.0.0.1:5702,127.0.0.1:5703 "${data_arg[@]}" > /dev/null
 }
 cluster_wait() {  # cluster_wait <container...>: seconds until every listed node logged its start (max 300 s), else "timeout"
   local t0=$(date +%s%N) n ok
@@ -207,8 +242,8 @@ trino_run() {  # Report 3: TPC-H SF1 through Trino 455 + our connector (ASSETS/t
   printf '%s\n' connector.name=arrow_flight arrow-flight.host=localhost arrow-flight.port=32010 arrow-flight.bearer-token=unused > "$d/etc/catalog/flight.properties"
   printf '%s\n' -server -Xmx3G -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djdk.attach.allowAttachSelf=true \
     --add-opens=java.base/java.nio=ALL-UNNAMED -Darrow.enable_unsafe_memory_access=true > "$d/etc/jvm.config"
-  docker rm -f trino > /dev/null 2>&1
-  docker run -d --name trino --network host --cpuset-cpus=$CPU_CL --memory=6g --memory-swap=6g \
+  owned_remove trino > /dev/null 2>&1
+  owned_run -d --name trino --network host --cpuset-cpus=$CPU_CL --memory=6g --memory-swap=6g \
     -v "$d/plugin":/usr/lib/trino/plugin/arrow-flight:ro -v "$d/etc/catalog/flight.properties":/etc/trino/catalog/flight.properties:ro \
     -v "$d/etc/jvm.config":/etc/trino/jvm.config:ro -v "$T/queries":/queries:ro trinodb/trino:455 > /dev/null
   for _ in $(seq 1 120); do docker exec trino trino --execute 'SELECT 1' > /dev/null 2>&1 && break; sleep 2; done
@@ -227,9 +262,13 @@ trino_run() {  # Report 3: TPC-H SF1 through Trino 455 + our connector (ASSETS/t
   awk -F'\t' 'NR>1 && $2!="OK"{print "  trino diff " $1 ": " $2 " " substr($3, 1, 200)}' "$d/compare.tsv" | head -8 >> "$O/result.txt"
   for e in "$d"/r1/*.err; do [ -e "$e" ] && echo "$(basename "$e" .err): $(grep -m1 -E 'Query .* failed|Error|Exception' "$e" | cut -c1-300)"; done \
     | sort -t: -k2 -u | head -6 | sed 's/^/  trino error /' >> "$O/result.txt"
-  docker logs trino > "$d/trino.log" 2>&1; docker rm -f trino > /dev/null 2>&1
+  docker logs trino > "$d/trino.log" 2>&1; owned_remove trino > /dev/null 2>&1
 }
-step() { echo -e "$1\t$2\t$(date +%s)\t$(cut -d' ' -f1 /proc/loadavg)" >> "$O/steps.tsv"; }
+step() {
+  local stamp
+  stamp=$(date +%s%N)
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$((stamp / 1000000000))" "$(cut -d' ' -f1 /proc/loadavg)" "$stamp" >> "$O/steps.tsv"
+}
 tpch() {  # tpch <name> <sf> <reps>
   local d=$O/$1; mkdir -p "$d"
   cl timeout 1500 java -Duser.timezone=UTC --add-opens java.base/java.nio=ALL-UNNAMED -cp "$JDBC" "$HERE/clients/FlightTpch.java" \
@@ -266,8 +305,8 @@ side() {  # side <A|B|C> <round>
   if [ "$SERVER" = gizmo ]; then  # GizmoSQL requires a login: JDBC user/password, ADBC username/password, Scan.java Basic
     CL_USER=$GZ_USER; CL_PASS=$GZ_PASS; JDBC_URI="$JDBC_URI&user=$GZ_USER&password=$GZ_PASS"; fi
   case " $flags " in *" TLS "*)
-    flags=$(echo " $flags " | sed 's/ TLS / /'); SECURE=1; ADBC_URI=grpc+tls://localhost:32010; CL_TOKEN=$TOKEN; CL_CA=$OUT/tls/cert.pem
-    JDBC_URI="jdbc:arrow-flight-sql://localhost:32010/?useEncryption=true&token=$TOKEN&tlsRootCerts=$OUT/tls/cert.pem";;
+    flags=$(echo " $flags " | sed 's/ TLS / /'); SECURE=1; ADBC_URI=grpc+tls://localhost:32010; CL_TOKEN=$TOKEN; CL_CA=$TLS_DIR/cert.pem
+    JDBC_URI="jdbc:arrow-flight-sql://localhost:32010/?useEncryption=true&token=$TOKEN&tlsRootCerts=$TLS_DIR/cert.pem";;
   esac
   # CZSTD / CLZ4: every ADBC client of that side asks for compressed result streams (call header arrow-compression)
   CL_COMP=
@@ -276,18 +315,36 @@ side() {  # side <A|B|C> <round>
   O=$OUT/$s/r$r; rm -rf "$O"; mkdir -p "$O"
   log "round $r side $s server=${SERVER:-default} layout=$layout flags=[$flags] client-compression=${CL_COMP:-none}"
   [ -n "$CL_COMP" ] && echo "client_compression: $CL_COMP (ADBC call header arrow-compression)" >> "$O/result.txt"
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+    observe_begin "$s" "$r" "${POSITION:-0}" "$SERVER"
+  fi
   step start begin
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 && $WORKLOADS == cluster && $SERVER == up-* ]]; then
+    echo 'cluster: n/a (this three-node harness supports the fork topology)' > "$O/result.txt"
+    observe_end
+    return 0
+  fi
   # shellcheck disable=SC2086
   if ! start_server "$(data_dir $layout sf10)" $flags > "$O/start.txt" 2>&1; then
-    echo "START FAILED: $(grep -m4 -iE 'exception|error|caused by' "$O/start.txt" | cut -c1-300 | tr '\n' ' ')" >> "$O/result.txt"; return; fi
+    echo "START FAILED: $(grep -m4 -iE 'exception|error|caused by' "$O/start.txt" | cut -c1-300 | tr '\n' ' ')" >> "$O/result.txt"
+    if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+      observe_end
+      OBS_FAILURES=$((OBS_FAILURES + 1))
+    fi
+    return
+  fi
+  step start end
   # docker stats of the server container every ~5 s for the whole side (survives server restarts)
   rm -f "$O/.stats-stop"
   ( while [ ! -e "$O/.stats-stop" ]; do
       docker stats --no-stream --format "{{.CPUPerc}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.PIDs}}" flight 2>/dev/null | sed "s|^|$(date +%s)\t|" >> "$O/docker-stats.tsv"
       sleep 3; done ) &
   local statspid=$!
-  mem idle
   firstq
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 ]]; then
+    docker exec flight java -version > "$O/server-java-version.txt" 2>&1 || true
+  fi
+  mem idle
   if [ -n "$SECURE" ]; then  # evidence that the secured side really is: plain and wrong-token connections must fail
     for probe in "grpc://localhost:32010 $TOKEN" "$ADBC_URI wrong-token" "$ADBC_URI $TOKEN"; do set -- $probe
       echo "tls_probe uri=$1 token=$([ "$2" = "$TOKEN" ] && echo right || echo wrong): $(docker exec -e FLIGHT_TOKEN="$2" -e FLIGHT_CA="$CL_CA" client env PYTHONPATH="$HERE/clients" $PY -W ignore -c 'import sys, flightconn, adbc_driver_flightsql.dbapi as d
@@ -306,9 +363,9 @@ except Exception as e:
       step small begin
       for c in "1 20" "8 10" "32 5"; do set -- $c
         cl timeout 600 java -Xmx1g -Duser.timezone=UTC --add-opens java.base/java.nio=ALL-UNNAMED -cp "$JDBC" "$HERE/clients/Lat.java" \
-          "$JDBC_URI" $1 $2 "$O/small-jdbc-c$1.csv" 2>"$O/small-jdbc-c$1.err" | grep '^jdbc' >> "$O/result.txt"
+          "$JDBC_URI" $1 $2 "$O/small-jdbc-c$1.csv" 2>"$O/small-jdbc-c$1.err" | tee "$O/small-jdbc-c$1.stdout" | grep '^jdbc' >> "$O/result.txt"
         cl timeout 600 $PY -W ignore "$HERE/clients/lat.py" "$ADBC_URI" $1 $2 "$O/small-adbc-c$1.csv" \
-          2>"$O/small-adbc-c$1.err" | grep '^adbc' >> "$O/result.txt"
+          2>"$O/small-adbc-c$1.err" | tee "$O/small-adbc-c$1.stdout" | grep '^adbc' >> "$O/result.txt"
       done
       step small end; mem small ;;
     sf10) step jdbc10 begin; tpch jdbc10 sf10 2; step jdbc10 end; mem jdbc10 ;;
@@ -317,13 +374,13 @@ except Exception as e:
       step scan begin
       for c in 1 4 8; do
         cl timeout 900 java -Xmx1g -XX:MaxDirectMemorySize=3g --add-opens java.base/java.nio=ALL-UNNAMED -Darrow.enable_unsafe_memory_access=true \
-          -cp "$SRV/server.jar" "$HERE/clients/Scan.java" localhost 32010 $c 1 complete "SELECT * FROM tpch.lineitem" 2>"$O/scan-c$c.err" | grep '^scan' >> "$O/result.txt"
+          -cp "$SRV/server.jar" "$HERE/clients/Scan.java" localhost 32010 $c 1 complete "SELECT * FROM tpch.lineitem" 2>"$O/scan-c$c.err" | tee "$O/scan-c$c.stdout" | grep '^scan' >> "$O/result.txt"
       done
       step scan end; mem scan ;;
     adbcscan)
       step adbcscan begin
       cl timeout 900 $PY -W ignore "$HERE/clients/scan_adbc.py" "$ADBC_URI" "SELECT * FROM tpch.lineitem" \
-        2>"$O/adbcscan.err" | grep '^adbcscan' >> "$O/result.txt"
+        2>"$O/adbcscan.err" | tee "$O/adbcscan.stdout" | grep '^adbcscan' >> "$O/result.txt"
       step adbcscan end; mem adbcscan ;;
     heavy4)
       step heavy4 begin
@@ -341,26 +398,27 @@ except Exception as e:
         step load-jdbc-c$c begin
         cl env SMALL_CLASSES=$LOAD_CLASSES LOAD_WARMUP_S=10 LOAD_DURATION_S=60 timeout 300 java -Xmx2g -Duser.timezone=UTC --add-opens java.base/java.nio=ALL-UNNAMED \
           -cp "$JDBC" "$HERE/clients/Lat.java" "$JDBC_URI" $c 0 "$O/load-jdbc-c$c.csv" \
-          2>"$O/load-jdbc-c$c.err" | grep '^jdbc' | sed 's/^/load /' >> "$O/result.txt"
+          2>"$O/load-jdbc-c$c.err" | tee "$O/load-jdbc-c$c.stdout" | grep '^jdbc' | sed 's/^/load /' >> "$O/result.txt"
         step load-jdbc-c$c end; mem load-jdbc-c$c
         step load-adbc-c$c begin
         cl env SMALL_CLASSES=$LOAD_CLASSES timeout 300 $PY -W ignore "$HERE/clients/load.py" "$ADBC_URI" $c 10 60 "$O/load-adbc-c$c.csv" \
-          2>"$O/load-adbc-c$c.err" | grep '^adbc' | sed 's/^/load /' >> "$O/result.txt"
+          2>"$O/load-adbc-c$c.err" | tee "$O/load-adbc-c$c.stdout" | grep '^adbc' | sed 's/^/load /' >> "$O/result.txt"
         step load-adbc-c$c end; mem load-adbc-c$c
       done ;;
     mixed)  # 32 ADBC small-query clients alone, then with 2 heavy SF10 streams (q01, q18 back to back over ADBC)
       step mixed-base begin
       cl env SMALL_CLASSES=$LOAD_CLASSES timeout 300 $PY -W ignore "$HERE/clients/load.py" "$ADBC_URI" 32 10 60 "$O/mixed-base.csv" \
-        2>"$O/mixed-base.err" | grep '^adbc' | sed 's/^/mixed-base /' >> "$O/result.txt"
+        2>"$O/mixed-base.err" | tee "$O/mixed-base.stdout" | grep '^adbc' | sed 's/^/mixed-base /' >> "$O/result.txt"
       step mixed-base end; mem mixed-base
       step mixed begin
       cl env SMALL_CLASSES=$LOAD_CLASSES timeout 300 $PY -W ignore "$HERE/clients/load.py" "$ADBC_URI" 32 10 60 "$O/mixed-small.csv" \
-        2>"$O/mixed-small.err" | grep '^adbc' | sed 's/^/mixed-small /' >> "$O/result.txt" &
+        2>"$O/mixed-small.err" | tee "$O/mixed-small.stdout" | grep '^adbc' | sed 's/^/mixed-small /' >> "$O/result.txt" &
       pids=($!)
       for q in q01 q18; do
         ( mkdir -p "$O/mixq-$q"; cp "$QUERIES/$q.sql" "$O/mixq-$q/"; end=$(( $(date +%s) + 73 )); i=0
           while [ "$(date +%s)" -lt $end ]; do
-            cl timeout 900 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/mixq-$q" 1 "$O/mixed-$q-$i" > /dev/null 2>&1
+            mkdir -p "$O/mixed-$q-$i"
+            cl timeout 900 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/mixq-$q" 1 "$O/mixed-$q-$i" > "$O/mixed-$q-$i/runner.txt" 2>&1
             awk -F'\t' -v q=$q -v i=$i -v t="$(date +%s)" 'NR==2{print "mixed-heavy", q, i, $2, $5, $3, $4, t}' "$O/mixed-$q-$i/summary.tsv" >> "$O/mixed-heavy.txt"
             i=$((i + 1)); done ) &
         pids+=($!)
@@ -370,8 +428,8 @@ except Exception as e:
     heavy4a)  # 4 heavy SF10 queries at once over ADBC (every server answers ADBC)
       step heavy4a begin
       for q in q01 q09 q18 q21; do
-        mkdir -p "$O/h4-$q"; cp "$QUERIES/$q.sql" "$O/h4-$q/"
-        cl timeout 1200 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/h4-$q" 1 "$O/heavy4a-$q" > /dev/null 2>&1 &
+        mkdir -p "$O/h4-$q" "$O/heavy4a-$q"; cp "$QUERIES/$q.sql" "$O/h4-$q/"
+        cl timeout 1200 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/h4-$q" 1 "$O/heavy4a-$q" > "$O/heavy4a-$q/runner.txt" 2>&1 &
         pids+=($!)
       done
       wait "${pids[@]}"; pids=()
@@ -406,8 +464,8 @@ except Exception as e:
     soak)  # Report 3: 30 min of 32 ADBC small-query clients (6 x 5 min segments) + 1 heavy stream (q01 / q18 alternating);
            # JVM heap / GC / threads and RSS every 10 s
       step soak begin
-      docker rm -f jsamp > /dev/null 2>&1
-      docker run -d --name jsamp --pid container:flight --cap-add SYS_PTRACE --cpuset-cpus=$CPU_CL eclipse-temurin:21-jdk sleep infinity > /dev/null
+      owned_remove jsamp > /dev/null 2>&1
+      owned_run -d --name jsamp --pid container:flight --cap-add SYS_PTRACE --cpuset-cpus=$CPU_CL eclipse-temurin:21-jdk sleep infinity > /dev/null
       rm -f "$O/.soak-stop"
       ( while [ ! -e "$O/.soak-stop" ]; do
           { echo "== $(date +%s) $(docker exec flight sh -c 'grep -E "VmRSS|Threads" /proc/1/status' | tr -s ' \t\n' ' ')"
@@ -415,22 +473,23 @@ except Exception as e:
           } >> "$O/soak-jvm.txt"; sleep 10; done ) & local jp=$!
       ( q=q01; i=0; while [ ! -e "$O/.soak-stop" ]; do
           mkdir -p "$O/soakq-$q"; cp "$QUERIES/$q.sql" "$O/soakq-$q/"
-          cl timeout 900 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/soakq-$q" 1 "$O/soak-$q-$i" > /dev/null 2>&1
+          mkdir -p "$O/soak-$q-$i"
+          cl timeout 900 $PY -W ignore "$HERE/clients/tpch_adbc.py" "$ADBC_URI" "$O/soakq-$q" 1 "$O/soak-$q-$i" > "$O/soak-$q-$i/runner.txt" 2>&1
           awk -F'\t' -v q=$q -v i=$i -v t="$(date +%s)" 'NR==2{print "soak-heavy", q, i, $2, $5, $3, $4, t}' "$O/soak-$q-$i/summary.tsv" >> "$O/soak-heavy.txt"
           i=$((i + 1)); [ $q = q01 ] && q=q18 || q=q01; done ) & local hp=$!
       for seg in 1 2 3 4 5 6; do
         cl env SMALL_CLASSES=$LOAD_CLASSES timeout 600 $PY -W ignore "$HERE/clients/load.py" "$ADBC_URI" 32 $([ $seg = 1 ] && echo 10 || echo 0) 300 \
-          "$O/soak-seg$seg.csv" 2>"$O/soak-seg$seg.err" | grep '^adbc' | sed "s/^/soak seg=$seg /" >> "$O/result.txt"
+          "$O/soak-seg$seg.csv" 2>"$O/soak-seg$seg.err" | tee "$O/soak-seg$seg.stdout" | grep '^adbc' | sed "s/^/soak seg=$seg /" >> "$O/result.txt"
         alive soak-seg$seg || break
       done
-      touch "$O/.soak-stop"; wait $jp $hp; rm -f "$O/.soak-stop"; docker rm -f jsamp > /dev/null 2>&1
+      touch "$O/.soak-stop"; wait $jp $hp; rm -f "$O/.soak-stop"; owned_remove jsamp > /dev/null 2>&1
       step soak end; mem soak ;;
     cluster)  # Report 3, ours only: 3-node cluster on this runner (SF10 on S3: a complete answer
               # needs storage every node reads; on local disks the server refuses it): node stopped (graceful) before a query, node killed
               # (SIGKILL) during q18/q21, time until node 1 answers correctly again, time for a node to rejoin; answers vs reference
       case $SERVER in up-*|upstream) echo "cluster: n/a (upstream: no tested multi-node mode, ours only)" >> "$O/result.txt"; continue;; esac
       step cluster begin
-      docker logs flight > "$O/server-before-cluster.log" 2>&1; docker rm -f flight > /dev/null 2>&1
+      docker logs flight > "$O/server-before-cluster.log" 2>&1; owned_remove flight > /dev/null 2>&1
       local cdd; cdd=$(data_dir $layout sf10)
       # shellcheck disable=SC2086
       for i in 1 2 3; do cluster_node $i "$cdd" $flags; done
@@ -467,7 +526,8 @@ except Exception as e:
       for n in flight flight2 flight3; do docker logs $n > "$O/cluster-$n.log" 2>&1
         docker inspect -f "$n exit={{.State.ExitCode}} oom={{.State.OOMKilled}} running={{.State.Running}}" $n >> "$O/container.txt" 2>/dev/null; done
       grep -hE 'WARN|ERROR' "$O"/cluster-flight*.log | cut -c1-250 | sort | uniq -c | sort -rn | head -15 > "$O/cluster-warn.txt"
-      docker rm -f flight2 flight3 > /dev/null 2>&1
+      owned_remove flight2 >/dev/null 2>&1
+      owned_remove flight3 > /dev/null 2>&1
       # shellcheck disable=SC2086
       start_server "$cdd" $flags > "$O/restart-after-cluster.txt" 2>&1
       step cluster end ;;
@@ -480,23 +540,43 @@ except Exception as e:
       fi
       if [ "$sf1started" = 1 ]; then
         case $w in sf1) tpch jdbc1 sf1 3;; adbc1) tpch_adbc adbc1 3;; trino) trino_run;; esac; mem $w
-      else echo "START FAILED $w" >> "$O/result.txt"; fi
+      else
+        echo "START FAILED $w" >> "$O/result.txt"
+        [[ ${EGRET_FULL_COMPARE:-0} == 1 ]] && OBS_FAILURES=$((OBS_FAILURES + 1))
+      fi
       step $w end ;;
     esac
-    alive "$w" || start_server "$(data_dir $layout "$([ "$sf1started" = 1 ] && echo sf1 || echo sf10)")" $flags > "$O/restart.txt" 2>&1
+    if ! alive "$w"; then
+      [[ ${EGRET_FULL_COMPARE:-0} == 1 ]] && OBS_FAILURES=$((OBS_FAILURES + 1))
+      start_server "$(data_dir $layout "$([ "$sf1started" = 1 ] && echo sf1 || echo sf10)")" $flags > "$O/restart.txt" 2>&1
+    fi
   done
   docker logs flight > "$O/server-last.log" 2>&1
   grep -cE 'ERROR|OutOfMemory|SIGSEGV' "$O"/server-*.log | awk -F: '{s+=$NF} END{print s+0}' > "$O/server-errors.txt"
   step end end
   touch "$O/.stats-stop"; wait "$statspid" 2>/dev/null; rm -f "$O/.stats-stop"
   docker inspect -f 'container exit={{.State.ExitCode}} oom={{.State.OOMKilled}} running={{.State.Running}}' flight >> "$O/container.txt" 2>/dev/null
-  docker rm -f flight >/dev/null 2>&1
+  [[ ${EGRET_FULL_COMPARE:-0} == 1 ]] && observe_end
+  owned_remove flight >/dev/null 2>&1
 }
 
 for r in $(seq 1 "$ROUNDS"); do
-  if [ -n "$SERVER_C" ]; then
+  if [[ ${EGRET_FULL_COMPARE:-0} == 1 && -n $SERVER_C ]]; then
+    case $(((r - 1) % 3)) in
+      0) sides=(A B C);;
+      1) sides=(B C A);;
+      2) sides=(C A B);;
+    esac
+    POSITION=0
+    for s in "${sides[@]}"; do
+      POSITION=$((POSITION + 1))
+      side "$s" "$r"
+    done
+  elif [ -n "$SERVER_C" ]; then
     if [ $((r % 2)) = 1 ]; then side A "$r"; side B "$r"; side C "$r"; else side C "$r"; side B "$r"; side A "$r"; fi
   elif [ $((r % 2)) = 1 ]; then side A "$r"; side B "$r"; else side B "$r"; side A "$r"; fi
 done
-docker rm -f client s3 >/dev/null 2>&1
+owned_remove client >/dev/null 2>&1
+owned_remove s3 >/dev/null 2>&1
 log "done"
+if [[ ${EGRET_FULL_COMPARE:-0} == 1 && $OBS_FAILURES -gt 0 ]]; then exit 1; fi

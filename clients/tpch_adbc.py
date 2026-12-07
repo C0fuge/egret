@@ -10,6 +10,7 @@ import datetime
 import decimal
 import glob
 import hashlib
+import json
 import os
 import sys
 import time
@@ -43,7 +44,7 @@ def connect(uri):
         con.execute("CREATE SCHEMA tpch")
         for t in TABLES:
             con.execute(f"CREATE VIEW tpch.{t} AS SELECT * FROM read_parquet('{uri[7:]}/tpch/{t}/*.parquet')")
-        return con, lambda sql: con.execute(sql).fetch_arrow_table()
+        return con, lambda sql: list(con.execute(sql).fetch_record_batch())
     import flightconn
     import adbc_driver_flightsql as a
     import adbc_driver_flightsql.dbapi as d
@@ -52,8 +53,24 @@ def connect(uri):
     def run(sql):
         with con.cursor() as cur:
             cur.execute(sql)
-            return cur.fetch_arrow_table()
+            return list(cur.fetch_record_batch())
     return con, run
+
+
+def measure(run, sql, name, repetition):
+    """Keep the original timing boundary and capture every answer's shape and hash."""
+    begin_ns = time.time_ns()
+    start = time.perf_counter_ns()
+    batches = run(sql)
+    elapsed_ns = time.perf_counter_ns() - start
+    rows = [row for batch in batches for row in rows_of(batch)]
+    checksum = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()
+    return rows, {
+        "query": name, "repetition": repetition, "status": "ok",
+        "started_unix_ns": begin_ns, "elapsed_ns": elapsed_ns,
+        "rows": len(rows), "sha256": checksum, "batches": len(batches),
+        "arrow_buffer_bytes": sum(batch.nbytes for batch in batches),
+    }
 
 
 def main():
@@ -61,24 +78,36 @@ def main():
     os.makedirs(out, exist_ok=True)
     con, run = connect(uri)
     summary = ["query\tstatus\trows\tchecksum\tcold_s\tmin_s\tmedian_s"]
+    samples = os.path.join(out, "repetitions.jsonl")
     for q in sorted(glob.glob(os.path.join(qdir, "*.sql"))):
         name = os.path.basename(q)[:-4]
         sql = open(q).read().strip().rstrip(";")
-        times, rows = [], None
+        times, rows, first_checksum = [], None, None
         try:
-            for _ in range(reps):
-                t0 = time.perf_counter()
-                t = run(sql)
-                times.append(time.perf_counter() - t0)
+            for repetition in range(1, reps + 1):
+                begin_ns = time.time_ns()
+                try:
+                    result_rows, observation = measure(run, sql, name, repetition)
+                except Exception as error:
+                    with open(samples, "a") as log:
+                        log.write(json.dumps({"query": name, "repetition": repetition,
+                                              "status": "FAIL", "started_unix_ns": begin_ns,
+                                              "elapsed_ns": time.time_ns() - begin_ns,
+                                              "error_type": type(error).__name__}) + "\n")
+                    raise
+                with open(samples, "a") as log:
+                    log.write(json.dumps(observation) + "\n")
+                times.append(observation["elapsed_ns"] / 1e9)
                 if rows is None:
-                    rows = rows_of(t)
+                    rows = result_rows
+                    first_checksum = observation["sha256"]
         except Exception as e:
             open(os.path.join(out, name + ".error"), "w").write(f"{type(e).__name__}: {e}\n")
             print(f"{name:6s} FAIL   {str(e).splitlines()[0][:200] if str(e) else type(e).__name__}", flush=True)
             summary.append(f"{name}\tFAIL\t\t\t\t\t")
             continue
         open(os.path.join(out, name + ".tsv"), "w").write("\n".join(rows) + "\n")
-        chk = hashlib.sha256("\n".join(sorted(rows)).encode()).hexdigest()[:12]
+        chk = first_checksum[:12]
         warm = sorted(times[1:] or times)
         line = f"{name}\tok\t{len(rows)}\t{chk}\t{times[0]:.3f}\t{warm[0]:.3f}\t{warm[len(warm) // 2]:.3f}"
         print(line, flush=True)

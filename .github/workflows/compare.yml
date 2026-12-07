@@ -23,6 +23,9 @@ on:
       ours-cache:
         description: 'kestrel id for the alias ours-cache (newer pre-release with the S3 read cache; final run of the task)'
         default: '4e77c6bda59a'
+      ours-build-ref:
+        description: 'Full kestrel commit SHA for the artifact-only ours-build variant'
+        default: ''
       only:
         description: 'Comma-separated job ids (<variant>-<storage>) to run from the wave (empty = all)'
         default: ''
@@ -67,6 +70,7 @@ jobs:
       matrix: ${{ steps.m.outputs.matrix }}
       upstream: ${{ steps.m.outputs.upstream }}
       upbuilds: ${{ steps.m.outputs.upbuilds }}
+      ours-build: ${{ steps.m.outputs.ours_build }}
       servers: ${{ steps.m.outputs.servers }}
       trino: ${{ steps.m.outputs.trino }}
     steps:
@@ -77,6 +81,7 @@ jobs:
           ONLY: ${{ inputs.only }}
           OURS_NEW: ${{ inputs.ours-new }}
           OURS_CACHE: ${{ inputs.ours-cache }}
+          OURS_BUILD: ${{ inputs.ours-build-ref }}
           UP_NATIVE: ${{ inputs.upstream-ref }}
           UP_MAIN: ${{ inputs.upstream-main-ref }}
           GH_TOKEN: ${{ github.token }}
@@ -91,12 +96,14 @@ jobs:
           echo "ours-new=$OURS_NEW up-native=$UP_NATIVE_SHA up-main=$UP_MAIN_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
           [ -n "$OURS_NEW" ] && [ ${#UP_NATIVE_SHA} = 40 ] && [ ${#UP_MAIN_SHA} = 40 ]
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
-          import json, os
+          import json, os, re
           w = json.load(open(f"ci/waves/{os.environ['WAVE']}.json"))
           alias = {"ours-new": os.environ["OURS_NEW"], "ours-27f5": "27f583adccd7", "ours-cache": os.environ.get("OURS_CACHE", "")}
           up = {"up-native": os.environ["UP_NATIVE_SHA"], "up-main": os.environ["UP_MAIN_SHA"]}
           for j in w:
               j["id"] = f"{j['variant']}-{j['storage']}".replace("+", "_")
+              if "rounds" in j and (type(j["rounds"]) is not int or not 1 <= j["rounds"] <= 3):
+                  raise SystemExit(f"Invalid rounds for {j['id']}")
               for s in "abc":
                   if s == "c" and not j.get("c_server"):
                       continue
@@ -106,10 +113,16 @@ jobs:
           if only:
               w = [j for j in w if j["id"] in only or j["variant"] in only]
           used = sorted({j.get(f"{s}_server", "") for j in w for s in "abc"} & set(up))
+          build_ours = any(j.get(f"{s}_server") == "ours-build" for j in w for s in "abc")
+          if build_ours and not re.fullmatch(r"[0-9a-f]{40}", os.environ["OURS_BUILD"]):
+              raise SystemExit("ours-build requires an immutable 40-character commit SHA")
+          if os.environ["WAVE"] == "three-way-20261208" and not build_ours:
+              raise SystemExit("Three-way comparison requires the artifact-only current build")
           print("matrix=" + json.dumps({"include": w}))
           print("upstream=" + str(bool(used)).lower())
+          print("ours_build=" + str(build_ours).lower())
           print("upbuilds=" + json.dumps([{"name": n, "ref": up[n]} for n in used] or [{"name": "none", "ref": ""}]))
-          print("servers=" + json.dumps(alias | up))
+          print("servers=" + json.dumps(alias | up | ({"ours-build": os.environ["OURS_BUILD"]} if build_ours else {})))
           print("trino=" + str(any("trino" in j["workloads"].split() for j in w)).lower())
           EOF
 
@@ -129,6 +142,13 @@ jobs:
           ref: ${{ matrix.ref }}
           path: up
           persist-credentials: false
+      - if: needs.plan.outputs.ours-build == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: C0fuge/kestrel
+          ref: ${{ inputs.ours-build-ref }}
+          path: build-settings
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -137,19 +157,36 @@ jobs:
           cache-dependency-path: up/**/pom.xml
       - name: Build shaded server jar (tests skipped) + its provided (Hadoop) dependencies
         working-directory: up
+        env:
+          BUILD_REF: ${{ matrix.ref }}
         run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/up"
+          exec > >(tee "$RUNNER_TEMP/up/build.log") 2>&1
+          test "$(git rev-parse HEAD)" = "$BUILD_REF"
+          settings="$GITHUB_WORKSPACE/build-settings/tools/ci/maven-central-cache.xml"
+          maven=(-B -ntp)
+          if [ -f "$settings" ]; then
+            maven+=(--settings "$settings")
+            cp "$settings" "$RUNNER_TEMP/up/maven-settings.xml"
+          fi
           chmod +x mvnw
-          ./mvnw -B -ntp -DskipTests -Dcheckstyle.skip -Dspotbugs.skip -Djacoco.skip -Denforcer.skip -pl flight-server -am install   # runner-local ~/.m2 only: copy-dependencies needs the sibling modules
-          ./mvnw -B -ntp -pl flight-server dependency:copy-dependencies -DincludeScope=provided -DoutputDirectory="$RUNNER_TEMP/up/libs"
+          ./mvnw --version
+          ./mvnw "${maven[@]}" -DskipTests -Dcheckstyle.skip -Dspotbugs.skip -Djacoco.skip -Denforcer.skip -pl flight-server -am install   # runner-local ~/.m2 only: copy-dependencies needs the sibling modules
+          ./mvnw "${maven[@]}" -pl flight-server dependency:copy-dependencies -DincludeScope=provided -DoutputDirectory="$RUNNER_TEMP/up/libs"
           # S3: hadoop-aws + the AWS SDK modules S3A loads, resolved exactly as upstream's docker/Dockerfile.bench does
           # (refs without docker/hadoop-aws, e.g. main, have no S3 settings at all: their S3 jobs are n/a)
           if [ -f docker/hadoop-aws/pom.xml ]; then
-            ./mvnw -B -ntp -f docker/hadoop-aws/pom.xml dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$RUNNER_TEMP/up/libs"
+            ./mvnw "${maven[@]}" -f docker/hadoop-aws/pom.xml dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory="$RUNNER_TEMP/up/libs"
           fi
       - name: Collect
         run: |
           O="$RUNNER_TEMP/up"; ls -la up/flight-server/target/*.jar
-          j=$(ls -S up/flight-server/target/*.jar | grep -vE 'original-|sources|javadoc|tests' | head -1)
+          j=$(find up/flight-server/target -maxdepth 1 -name 'arrow-flight-server-*-shaded.jar' -print -quit)
+          # The upstream project used unclassified shaded artifacts on some revisions.
+          if [ -z "$j" ]; then
+            j=$(ls -S up/flight-server/target/*.jar | grep -vE 'original-|sources|javadoc|tests' | sed -n '1p')
+          fi
           cp "$j" "$O/server.jar"
           echo "${{ matrix.name }} $(git -C up rev-parse HEAD) $(git -C up log -1 --format=%cs) $(basename "$j")" > "$O/REF.txt"
           (cd "$O" && sha256sum server.jar libs/*.jar > SHA256SUMS && ls libs | wc -l && cat REF.txt)
@@ -157,11 +194,55 @@ jobs:
           grep -rniE 'zstd|compression|codec' up --include=*.java --include=*.properties --include=*.md --include=*.sh --include=*.yml \
             | grep -v '/test/' | cut -c1-240 | head -80 > "$O/COMPRESSION.txt" || true
           cat "$O/COMPRESSION.txt"
-      - uses: actions/upload-artifact@v4
+      - if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: upstream-${{ matrix.name }}
           path: ${{ runner.temp }}/up
-          retention-days: 14
+          retention-days: ${{ inputs.wave == 'three-way-20261208' && 30 || 14 }}
+
+  ours-build:
+    needs: plan
+    if: needs.plan.outputs.ours-build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: C0fuge/kestrel
+          ref: ${{ inputs.ours-build-ref }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build current fork for comparison
+        env:
+          BUILD_REF: ${{ inputs.ours-build-ref }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ours-build"
+          mkdir -p "$out/libs"
+          exec > >(tee "$out/build.log") 2>&1
+          test "$(git rev-parse HEAD)" = "$BUILD_REF"
+          printf 'ours-build %s %s\n' "$BUILD_REF" "$(git log -1 --format=%cs)" > "$out/REF.txt"
+          cp tools/ci/maven-central-cache.xml "$out/maven-settings.xml"
+          ./mvnw --version
+          ./mvnw -B -ntp --settings "$out/maven-settings.xml" clean package -Plinux-only \
+            -DskipTests -Dcheckstyle.skip -Dspotbugs.skip -Djacoco.skip
+          jars=(flight-server/target/arrow-flight-server-*-shaded.jar)
+          [ "${#jars[@]}" -eq 1 ] && [ -f "${jars[0]}" ]
+          cp "${jars[0]}" "$out/server.jar"
+          cp flight-server/target/libs/*.jar "$out/libs/"
+          tools/make-plugin-dir.sh "$out" s3 lakefs iceberg hive jdbc
+          (cd "$out" && find server.jar libs plugins -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ours-build
+          path: ${{ runner.temp }}/ours-build
+          retention-days: 30
 
   trino-plugin:
     # Trino connector of C0fuge/heron (public, built read-only from main), its Trino TPC-H SF1 queries and DuckDB reference answers
@@ -196,13 +277,13 @@ jobs:
           retention-days: 14
 
   ab:
-    needs: [data, plan, upstream, trino-plugin]
-    if: ${{ !cancelled() && needs.data.result == 'success' && needs.plan.result == 'success' && needs.upstream.result != 'cancelled' && needs.trino-plugin.result != 'cancelled' && needs.trino-plugin.result != 'failure' }}
+    needs: [data, plan, upstream, ours-build, trino-plugin]
+    if: ${{ !cancelled() && needs.data.result == 'success' && needs.plan.result == 'success' && (needs.upstream.result == 'skipped' || needs.upstream.result == 'success') && (needs.ours-build.result == 'skipped' || needs.ours-build.result == 'success') && (needs.trino-plugin.result == 'skipped' || needs.trino-plugin.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 170
     strategy:
       fail-fast: false
-      max-parallel: 20
+      max-parallel: ${{ inputs.wave == 'three-way-20261208' && 8 || 20 }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
@@ -210,6 +291,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Record comparison job identity
+        if: inputs.wave == 'three-way-20261208'
+        env:
+          JOB_ID: ${{ matrix.id }}
+          MATRIX_ROW: ${{ toJSON(matrix) }}
+        run: |
+          O="$RUNNER_TEMP/out/$JOB_ID/provenance"
+          mkdir -p "$O"
+          printf '%s\n' "$MATRIX_ROW" > "$O/matrix-row.json"
+          printf '%s\n' "$GITHUB_SHA" > "$O/workflow-sha.txt"
+          lscpu > "$O/lscpu.txt"
+          { uname -a; free -b; df -B1 "$RUNNER_TEMP"; java -version; docker version; } > "$O/runner.txt" 2>&1
       - uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/data/default
@@ -225,12 +318,42 @@ jobs:
         with:
           name: trino-plugin
           path: ${{ runner.temp }}/assets/trino
+      - if: contains(matrix.a_server, 'ours-build') || contains(matrix.b_server, 'ours-build') || contains(matrix.c_server || '', 'ours-build')
+        uses: actions/download-artifact@v4
+        with:
+          name: ours-build
+          path: ${{ runner.temp }}/ours-build
       - name: Assets
         env:
           SERVERS: ${{ matrix.a_server }} ${{ matrix.b_server }} ${{ matrix.c_server }}
           UPSTREAM_DIR: ${{ runner.temp }}/upstream
-        run: bash ci/setup-compare.sh "$RUNNER_TEMP/assets"
+          OURS_BUILD_DIR: ${{ runner.temp }}/ours-build
+          OURS_BUILD_REF: ${{ inputs.ours-build-ref }}
+          EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
+          JOB_ID: ${{ matrix.id }}
+        run: |
+          set -o pipefail
+          A="$RUNNER_TEMP/assets"
+          if [ "$EGRET_FULL_COMPARE" != 1 ]; then
+            bash ci/setup-compare.sh "$A"
+            exit
+          fi
+          O="$RUNNER_TEMP/out/$JOB_ID/provenance"
+          bash ci/setup-compare.sh "$A" 2>&1 | tee "$O/setup.log"
+          for s in $SERVERS; do
+            mkdir -p "$O/$s"
+            (
+              cd "$A/srv/$s"
+              paths=(server.jar libs)
+              if [ -d plugins ]; then paths+=(plugins); fi
+              find "${paths[@]}" -type f -print0 | sort -z | xargs -0 sha256sum
+            ) > "$O/$s/SHA256SUMS"
+            cp "$A/srv/$s/REF.txt" "$O/$s/"
+          done
+          (cd "$RUNNER_TEMP/data/default" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$O/dataset-SHA256SUMS"
+          (cd "$A" && find duckdb156 duckdb-upstream -type f -print0 | sort -z | xargs -0 sha256sum) > "$O/extensions-SHA256SUMS"
       - name: Reference answers (in-process DuckDB on the same Parquet files)
+        if: inputs.wave != 'three-way-20261208' || contains(matrix.workloads, 'sf1') || contains(matrix.workloads, 'adbc1') || contains(matrix.workloads, 'cluster')
         run: |
           OUT="$RUNNER_TEMP/out/${{ matrix.id }}"; mkdir -p "$OUT/ref"
           for sf in sf1 sf10; do
@@ -251,9 +374,10 @@ jobs:
           FLAGS_A: ${{ matrix.a_flags }}
           FLAGS_B: ${{ matrix.b_flags }}
           STORAGE: ${{ matrix.storage }}
-          ROUNDS: ${{ inputs.rounds }}
+          ROUNDS: ${{ matrix.rounds || inputs.rounds }}
           WORKLOADS: ${{ matrix.workloads }}
           SMALL_CLASSES: ${{ matrix.small_classes }}
+          EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
         run: |
           nproc; free -g; grep -m1 'model name' /proc/cpuinfo; df -h "$RUNNER_TEMP" | tail -1
           OUT="$RUNNER_TEMP/out/${{ matrix.id }}"; mkdir -p "$OUT"
@@ -266,7 +390,8 @@ jobs:
                      "mem_mb": mem, "runner": f"{os.environ.get('RUNNER_OS')} {os.environ.get('ImageOS', '')} {os.cpu_count()} vCPU {cpu}"},
                     open(sys.argv[1], "w"), indent=1)
           EOF
-          ASSETS="$RUNNER_TEMP/assets" DATA="$RUNNER_TEMP/data" OUT="$OUT" QUERIES="$PWD/queries/tpch-schema" bash ci/ab.sh
+          export ASSETS="$RUNNER_TEMP/assets" DATA="$RUNNER_TEMP/data" OUT QUERIES="$PWD/queries/tpch-schema"
+          if [ "$STORAGE" = hdfs ]; then bash ci/three-way-hdfs.sh; else bash ci/ab.sh; fi
           # results in the job log too (artifacts are not readable from every environment)
           for f in "$OUT"/[ABC]/r*/result.txt; do echo "== $f"; cat "$f"; done
           for f in "$OUT"/[ABC]/r*/container.txt; do echo "== $f"; tail -3 "$f"; done
@@ -277,11 +402,11 @@ jobs:
         with:
           name: ab-${{ matrix.id }}
           path: ${{ runner.temp }}/out/
-          retention-days: 14
+          retention-days: ${{ inputs.wave == 'three-way-20261208' && 30 || 14 }}
 
   aggregate:
     needs: [plan, ab]
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && inputs.wave != 'three-way-20261208' && needs.plan.outputs.ours-build != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -336,3 +461,63 @@ jobs:
           git add results README.md
           git commit -m "Results: wave $WAVE (run $GITHUB_RUN_ID)" || exit 0
           for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
+
+  aggregate-artifacts:
+    needs: [plan, ab]
+    if: ${{ !cancelled() && needs.plan.outputs.ours-build == 'true' && (needs.ab.result == 'success' || needs.ab.result == 'failure') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ab-*
+          path: ${{ runner.temp }}/measurements
+      - name: Summarize all available pairs
+        env:
+          WAVE: ${{ inputs.wave }}
+          SOURCES: ${{ needs.plan.outputs.servers }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/summary" "$RUNNER_TEMP/pairs"
+          printf '%s\n' "$SOURCES" > "$RUNNER_TEMP/summary/sources.json"
+          python3 - <<'PY'
+          import itertools, json, os
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          for metadata in sorted((root / "measurements").glob("ab-*/*/job.json")):
+              job = metadata.parent
+              config = json.loads(metadata.read_text())
+              storage = config["storage"]
+              sides = [side for side in "ABC" if (job / side).is_dir()]
+              for a, b in itertools.combinations(sides, 2):
+                  pair = root / "pairs" / storage / f"{job.name}-{a}{b}"
+                  pair.mkdir(parents=True)
+                  (pair / "A").symlink_to(job / a, target_is_directory=True)
+                  (pair / "B").symlink_to(job / b, target_is_directory=True)
+                  if (job / "ref").is_dir():
+                      (pair / "ref").symlink_to(job / "ref", target_is_directory=True)
+                  if (job / "containers.txt").is_file():
+                      (pair / "containers.txt").symlink_to(job / "containers.txt")
+                  fields = {f"{name}_{dest}": config[f"{name}_{source.lower()}"]
+                            for dest, source in (("a", a), ("b", b))
+                            for name in ("server", "name", "flags")}
+                  (pair / "job.json").write_text(json.dumps(config | fields))
+          PY
+          for pairs in "$RUNNER_TEMP"/pairs/*; do
+            [ -d "$pairs" ] || continue
+            storage=${pairs##*/}
+            R="$RUNNER_TEMP/summary/$storage"
+            python3 ci/compare.py "$pairs" "$R" "Wave $WAVE, $storage, run $GITHUB_RUN_ID"
+            python3 ci/speed_report.py "$pairs" "$R/speed.md" "$GITHUB_RUN_ID"
+            python3 ci/load_report.py "$pairs" "$R/load.md" "$GITHUB_RUN_ID"
+            python3 ci/robust_report.py "$pairs" "$R/robust.md" "$GITHUB_RUN_ID"
+            cat "$R/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-summary
+          path: ${{ runner.temp }}/summary
+          retention-days: 30
