@@ -115,6 +115,9 @@ cat > "$out/hdfs-site.xml" <<EOF
   <property><name>dfs.datanode.address</name><value>0.0.0.0:9866</value></property>
   <property><name>dfs.namenode.datanode.registration.ip-hostname-check</name><value>false</value></property>
   <property><name>dfs.client.read.shortcircuit</name><value>false</value></property>
+  <!-- Upstream's Java client enables short-circuit reads during startup and requires a path.
+       The DataNode IP belongs to a different namespace. No UNIX socket is mounted in the benchmark server. -->
+  <property><name>dfs.domain.socket.path</name><value>/var/run/egret-hdfs/dn._PORT</value></property>
 </configuration>
 EOF
 cp "$out/hdfs-site.xml" "$out/core-site.xml"

@@ -29,6 +29,9 @@ on:
       only:
         description: 'Comma-separated job ids (<variant>-<storage>) to run from the wave (empty = all)'
         default: ''
+      hdfs-build-run:
+        description: 'Original compare run with server artifacts for a targeted three-way HDFS replay'
+        default: ''
       merge-run:
         description: 'Report from this run plus the finished jobs of an earlier compare run (run id; empty = none)'
         default: ''
@@ -84,6 +87,7 @@ jobs:
           OURS_BUILD: ${{ inputs.ours-build-ref }}
           UP_NATIVE: ${{ inputs.upstream-ref }}
           UP_MAIN: ${{ inputs.upstream-main-ref }}
+          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # aliases: ours-new = newest kestrel pre-release now, ours-<id prefix> = that release, up-native / up-main = upstream heads now
@@ -112,6 +116,13 @@ jobs:
           only = [x for x in os.environ.get("ONLY", "").split(",") if x]
           if only:
               w = [j for j in w if j["id"] in only or j["variant"] in only]
+          if os.environ["HDFS_BUILD_RUN"] and (
+              not re.fullmatch(r"[1-9][0-9]*", os.environ["HDFS_BUILD_RUN"])
+              or os.environ["WAVE"] != "three-way-20261208" or not w
+              or any(j["storage"] != "hdfs" or j.get("c_server") != "up-main" for j in w)
+              or not re.fullmatch(r"[0-9a-f]{40}", os.environ["UP_MAIN"])
+          ):
+              raise SystemExit("HDFS replay requires a numeric run ID, only three-way HDFS jobs, and a pinned upstream SHA")
           used = sorted({j.get(f"{s}_server", "") for j in w for s in "abc"} & set(up))
           build_ours = any(j.get(f"{s}_server") == "ours-build" for j in w for s in "abc")
           if build_ours and not re.fullmatch(r"[0-9a-f]{40}", os.environ["OURS_BUILD"]):
@@ -128,7 +139,7 @@ jobs:
 
   upstream:
     needs: plan
-    if: needs.plan.outputs.upstream == 'true'
+    if: needs.plan.outputs.upstream == 'true' && inputs.hdfs-build-run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -203,7 +214,7 @@ jobs:
 
   ours-build:
     needs: plan
-    if: needs.plan.outputs.ours-build == 'true'
+    if: needs.plan.outputs.ours-build == 'true' && inputs.hdfs-build-run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -281,6 +292,9 @@ jobs:
     if: ${{ !cancelled() && needs.data.result == 'success' && needs.plan.result == 'success' && (needs.upstream.result == 'skipped' || needs.upstream.result == 'success') && (needs.ours-build.result == 'skipped' || needs.ours-build.result == 'success') && (needs.trino-plugin.result == 'skipped' || needs.trino-plugin.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 170
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.wave == 'three-way-20261208' && 8 || 20 }}
@@ -296,11 +310,13 @@ jobs:
         env:
           JOB_ID: ${{ matrix.id }}
           MATRIX_ROW: ${{ toJSON(matrix) }}
+          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
         run: |
           O="$RUNNER_TEMP/out/$JOB_ID/provenance"
           mkdir -p "$O"
           printf '%s\n' "$MATRIX_ROW" > "$O/matrix-row.json"
           printf '%s\n' "$GITHUB_SHA" > "$O/workflow-sha.txt"
+          if [ -n "$HDFS_BUILD_RUN" ]; then printf '%s\n' "$HDFS_BUILD_RUN" > "$O/build-run.txt"; fi
           lscpu > "$O/lscpu.txt"
           { uname -a; free -b; df -B1 "$RUNNER_TEMP"; java -version; docker version; } > "$O/runner.txt" 2>&1
       - uses: actions/cache/restore@v4
@@ -313,6 +329,8 @@ jobs:
         with:
           pattern: upstream-up-*
           path: ${{ runner.temp }}/upstream
+          github-token: ${{ inputs.hdfs-build-run != '' && github.token || '' }}
+          run-id: ${{ inputs.hdfs-build-run || github.run_id }}
       - if: contains(matrix.workloads, 'trino')
         uses: actions/download-artifact@v4
         with:
@@ -323,12 +341,16 @@ jobs:
         with:
           name: ours-build
           path: ${{ runner.temp }}/ours-build
+          github-token: ${{ inputs.hdfs-build-run != '' && github.token || '' }}
+          run-id: ${{ inputs.hdfs-build-run || github.run_id }}
       - name: Assets
         env:
           SERVERS: ${{ matrix.a_server }} ${{ matrix.b_server }} ${{ matrix.c_server }}
           UPSTREAM_DIR: ${{ runner.temp }}/upstream
           OURS_BUILD_DIR: ${{ runner.temp }}/ours-build
           OURS_BUILD_REF: ${{ inputs.ours-build-ref }}
+          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
+          UP_MAIN_REF: ${{ inputs.upstream-main-ref }}
           EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
           JOB_ID: ${{ matrix.id }}
         run: |
@@ -339,6 +361,10 @@ jobs:
             exit
           fi
           O="$RUNNER_TEMP/out/$JOB_ID/provenance"
+          if [ -n "$HDFS_BUILD_RUN" ]; then
+            read -r role commit _ < "$UPSTREAM_DIR/upstream-up-main/REF.txt" || exit 1
+            [ "$role" = up-main ] && [ "$commit" = "$UP_MAIN_REF" ] || exit 1
+          fi
           bash ci/setup-compare.sh "$A" 2>&1 | tee "$O/setup.log"
           for s in $SERVERS; do
             mkdir -p "$O/$s"
