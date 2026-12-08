@@ -560,7 +560,7 @@ except Exception as e:
   owned_remove flight >/dev/null 2>&1
 }
 
-for r in $(seq 1 "$ROUNDS"); do
+for r in $(seq "${FIRST_ROUND:-1}" "$ROUNDS"); do
   if [[ ${EGRET_FULL_COMPARE:-0} == 1 && -n $SERVER_C ]]; then
     case $(((r - 1) % 3)) in
       0) sides=(A B C);;

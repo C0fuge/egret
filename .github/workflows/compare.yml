@@ -29,9 +29,12 @@ on:
       only:
         description: 'Comma-separated job ids (<variant>-<storage>) to run from the wave (empty = all)'
         default: ''
-      hdfs-build-run:
-        description: 'Original compare run with server artifacts for a targeted three-way HDFS replay'
+      reuse-builds-run:
+        description: 'Original compare run with server artifacts for a targeted three-way replay'
         default: ''
+      first-round:
+        description: 'First rotation to run (3 for the targeted S3 load replay)'
+        default: '1'
       merge-run:
         description: 'Report from this run plus the finished jobs of an earlier compare run (run id; empty = none)'
         default: ''
@@ -87,7 +90,9 @@ jobs:
           OURS_BUILD: ${{ inputs.ours-build-ref }}
           UP_NATIVE: ${{ inputs.upstream-ref }}
           UP_MAIN: ${{ inputs.upstream-main-ref }}
-          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
+          REUSE_BUILDS_RUN: ${{ inputs.reuse-builds-run }}
+          FIRST_ROUND: ${{ inputs.first-round }}
+          ROUNDS: ${{ inputs.rounds }}
           GH_TOKEN: ${{ github.token }}
         run: |
           # aliases: ours-new = newest kestrel pre-release now, ours-<id prefix> = that release, up-native / up-main = upstream heads now
@@ -116,13 +121,19 @@ jobs:
           only = [x for x in os.environ.get("ONLY", "").split(",") if x]
           if only:
               w = [j for j in w if j["id"] in only or j["variant"] in only]
-          if os.environ["HDFS_BUILD_RUN"] and (
-              not re.fullmatch(r"[1-9][0-9]*", os.environ["HDFS_BUILD_RUN"])
-              or os.environ["WAVE"] != "three-way-20261208" or not w
-              or any(j["storage"] != "hdfs" or j.get("c_server") != "up-main" for j in w)
-              or not re.fullmatch(r"[0-9a-f]{40}", os.environ["UP_MAIN"])
-          ):
-              raise SystemExit("HDFS replay requires a numeric run ID, only three-way HDFS jobs, and a pinned upstream SHA")
+          build_run = os.environ["REUSE_BUILDS_RUN"]
+          start = os.environ["FIRST_ROUND"]
+          if build_run:
+              hdfs_replay = start == "1" and all(j["storage"] == "hdfs" for j in w)
+              s3_replay = start == "3" and os.environ["ROUNDS"] == "3" and [j["id"] for j in w] == ["three-way-load-s3"]
+              if (not re.fullmatch(r"[1-9][0-9]*", build_run)
+                  or os.environ["WAVE"] != "three-way-20261208" or not w
+                  or not (hdfs_replay or s3_replay)
+                  or any(j.get("c_server") != "up-main" for j in w)
+                  or not re.fullmatch(r"[0-9a-f]{40}", os.environ["UP_MAIN"])):
+                  raise SystemExit("Replay requires a numeric run ID, a pinned upstream SHA, and the HDFS or third S3 load rotation")
+          elif start != "1":
+              raise SystemExit("A partial rotation requires the original build run")
           used = sorted({j.get(f"{s}_server", "") for j in w for s in "abc"} & set(up))
           build_ours = any(j.get(f"{s}_server") == "ours-build" for j in w for s in "abc")
           if build_ours and not re.fullmatch(r"[0-9a-f]{40}", os.environ["OURS_BUILD"]):
@@ -139,7 +150,7 @@ jobs:
 
   upstream:
     needs: plan
-    if: needs.plan.outputs.upstream == 'true' && inputs.hdfs-build-run == ''
+    if: needs.plan.outputs.upstream == 'true' && inputs.reuse-builds-run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -214,7 +225,7 @@ jobs:
 
   ours-build:
     needs: plan
-    if: needs.plan.outputs.ours-build == 'true' && inputs.hdfs-build-run == ''
+    if: needs.plan.outputs.ours-build == 'true' && inputs.reuse-builds-run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -310,13 +321,13 @@ jobs:
         env:
           JOB_ID: ${{ matrix.id }}
           MATRIX_ROW: ${{ toJSON(matrix) }}
-          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
+          REUSE_BUILDS_RUN: ${{ inputs.reuse-builds-run }}
         run: |
           O="$RUNNER_TEMP/out/$JOB_ID/provenance"
           mkdir -p "$O"
           printf '%s\n' "$MATRIX_ROW" > "$O/matrix-row.json"
           printf '%s\n' "$GITHUB_SHA" > "$O/workflow-sha.txt"
-          if [ -n "$HDFS_BUILD_RUN" ]; then printf '%s\n' "$HDFS_BUILD_RUN" > "$O/build-run.txt"; fi
+          if [ -n "$REUSE_BUILDS_RUN" ]; then printf '%s\n' "$REUSE_BUILDS_RUN" > "$O/build-run.txt"; fi
           lscpu > "$O/lscpu.txt"
           { uname -a; free -b; df -B1 "$RUNNER_TEMP"; java -version; docker version; } > "$O/runner.txt" 2>&1
       - uses: actions/cache/restore@v4
@@ -329,8 +340,8 @@ jobs:
         with:
           pattern: upstream-up-*
           path: ${{ runner.temp }}/upstream
-          github-token: ${{ inputs.hdfs-build-run != '' && github.token || '' }}
-          run-id: ${{ inputs.hdfs-build-run || github.run_id }}
+          github-token: ${{ inputs.reuse-builds-run != '' && github.token || '' }}
+          run-id: ${{ inputs.reuse-builds-run || github.run_id }}
       - if: contains(matrix.workloads, 'trino')
         uses: actions/download-artifact@v4
         with:
@@ -341,15 +352,15 @@ jobs:
         with:
           name: ours-build
           path: ${{ runner.temp }}/ours-build
-          github-token: ${{ inputs.hdfs-build-run != '' && github.token || '' }}
-          run-id: ${{ inputs.hdfs-build-run || github.run_id }}
+          github-token: ${{ inputs.reuse-builds-run != '' && github.token || '' }}
+          run-id: ${{ inputs.reuse-builds-run || github.run_id }}
       - name: Assets
         env:
           SERVERS: ${{ matrix.a_server }} ${{ matrix.b_server }} ${{ matrix.c_server }}
           UPSTREAM_DIR: ${{ runner.temp }}/upstream
           OURS_BUILD_DIR: ${{ runner.temp }}/ours-build
           OURS_BUILD_REF: ${{ inputs.ours-build-ref }}
-          HDFS_BUILD_RUN: ${{ inputs.hdfs-build-run }}
+          REUSE_BUILDS_RUN: ${{ inputs.reuse-builds-run }}
           UP_MAIN_REF: ${{ inputs.upstream-main-ref }}
           EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
           JOB_ID: ${{ matrix.id }}
@@ -361,7 +372,7 @@ jobs:
             exit
           fi
           O="$RUNNER_TEMP/out/$JOB_ID/provenance"
-          if [ -n "$HDFS_BUILD_RUN" ]; then
+          if [ -n "$REUSE_BUILDS_RUN" ]; then
             read -r role commit _ < "$UPSTREAM_DIR/upstream-up-main/REF.txt" || exit 1
             [ "$role" = up-main ] && [ "$commit" = "$UP_MAIN_REF" ] || exit 1
           fi
@@ -401,6 +412,7 @@ jobs:
           FLAGS_B: ${{ matrix.b_flags }}
           STORAGE: ${{ matrix.storage }}
           ROUNDS: ${{ matrix.rounds || inputs.rounds }}
+          FIRST_ROUND: ${{ inputs.first-round }}
           WORKLOADS: ${{ matrix.workloads }}
           SMALL_CLASSES: ${{ matrix.small_classes }}
           EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
@@ -409,7 +421,7 @@ jobs:
           OUT="$RUNNER_TEMP/out/${{ matrix.id }}"; mkdir -p "$OUT"
           python3 - "$OUT/job.json" <<'EOF'
           import json, os, sys
-          keys = ["VARIANT", "SERVER_A", "SERVER_B", "SERVER_C", "NAME_A", "NAME_B", "NAME_C", "FLAGS_A", "FLAGS_B", "FLAGS_C", "STORAGE", "ROUNDS", "WORKLOADS", "SMALL_CLASSES"]
+          keys = ["VARIANT", "SERVER_A", "SERVER_B", "SERVER_C", "NAME_A", "NAME_B", "NAME_C", "FLAGS_A", "FLAGS_B", "FLAGS_C", "STORAGE", "FIRST_ROUND", "ROUNDS", "WORKLOADS", "SMALL_CLASSES"]
           cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
           mem = next(int(l.split()[1]) // 1024 for l in open("/proc/meminfo") if l.startswith("MemTotal"))
           json.dump({k.lower(): os.environ.get(k, "") for k in keys} | {"servers": json.loads(os.environ["SERVERS_JSON"]), "kernel": os.uname().release,
