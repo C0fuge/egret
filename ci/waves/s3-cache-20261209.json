@@ -53,5 +53,21 @@
     "rounds": 2,
     "workloads": "load-adbc adbcscan",
     "small_classes": "point_orders,point_lineitem,count_filter"
+  },
+  {
+    "variant": "hdfs-profiles-upstream",
+    "storage": "hdfs",
+    "a_server": "ours-build",
+    "a_name": "balanced",
+    "a_flags": "-DresourceProfile=balanced",
+    "b_server": "ours-build",
+    "b_name": "speed",
+    "b_flags": "-DresourceProfile=speed",
+    "c_server": "up-main",
+    "c_name": "upstream",
+    "c_flags": "",
+    "rounds": 3,
+    "workloads": "load-adbc adbc10 adbcscan",
+    "small_classes": "point_orders,point_lineitem,count_filter"
   }
 ]
