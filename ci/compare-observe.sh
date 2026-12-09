@@ -26,6 +26,7 @@ observe_init() {
   docker version > "$OUT/setup/docker-version.txt" 2>&1
   local server
   for server in "$SERVER_A" "$SERVER_B" "$SERVER_C"; do
+    [[ -n "$server" ]] || continue
     (
       cd "$ASSETS/srv/$server" || exit 1
       find . -type f -print0 | sort -z | xargs -0r sha256sum

@@ -1,0 +1,31 @@
+[
+  {
+    "variant": "s3-cache-attribution",
+    "storage": "s3",
+    "a_server": "ours-build",
+    "a_name": "balanced",
+    "a_flags": "",
+    "b_server": "ours-build",
+    "b_name": "balanced-cache",
+    "b_flags": "-DduckDbExternalFileCache=true",
+    "c_server": "up-main",
+    "c_name": "upstream",
+    "c_flags": "",
+    "rounds": 3,
+    "workloads": "load-adbc",
+    "small_classes": "point_orders,point_lineitem,count_filter"
+  },
+  {
+    "variant": "s3-cache-tuning",
+    "storage": "s3",
+    "a_server": "ours-build",
+    "a_name": "balanced-cache",
+    "a_flags": "-DduckDbExternalFileCache=true",
+    "b_server": "ours-build",
+    "b_name": "speed-ordered",
+    "b_flags": "-DresourceProfile=speed -DduckDbPreserveInsertionOrder=true",
+    "rounds": 2,
+    "workloads": "load-adbc mixed adbc10 adbcscan",
+    "small_classes": "point_orders,point_lineitem,count_filter"
+  }
+]

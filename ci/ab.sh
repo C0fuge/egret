@@ -405,6 +405,16 @@ except Exception as e:
           2>"$O/load-adbc-c$c.err" | tee "$O/load-adbc-c$c.stdout" | grep '^adbc' | sed 's/^/load /' >> "$O/result.txt"
         step load-adbc-c$c end; mem load-adbc-c$c
       done ;;
+    load-adbc)  # Same S3 query mix as load, with a shorter ADBC-only sweep.
+      for c in 1 8 32; do
+        step load-adbc-c$c begin
+        if ! cl env SMALL_CLASSES=$LOAD_CLASSES timeout 300 "$PY" -W ignore "$HERE/clients/load.py" \
+          "$ADBC_URI" "$c" 10 20 "$O/load-adbc-c$c.csv" 2>"$O/load-adbc-c$c.err" \
+          | tee "$O/load-adbc-c$c.stdout" | grep '^adbc' | sed 's/^/load /' >> "$O/result.txt"; then
+          OBS_FAILURES=$((OBS_FAILURES + 1))
+        fi
+        step load-adbc-c$c end; mem load-adbc-c$c
+      done ;;
     mixed)  # 32 ADBC small-query clients alone, then with 2 heavy SF10 streams (q01, q18 back to back over ADBC)
       step mixed-base begin
       cl env SMALL_CLASSES=$LOAD_CLASSES timeout 300 $PY -W ignore "$HERE/clients/load.py" "$ADBC_URI" 32 10 60 "$O/mixed-base.csv" \

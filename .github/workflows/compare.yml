@@ -79,6 +79,7 @@ jobs:
       ours-build: ${{ steps.m.outputs.ours_build }}
       servers: ${{ steps.m.outputs.servers }}
       trino: ${{ steps.m.outputs.trino }}
+      observed: ${{ steps.m.outputs.observed }}
     steps:
       - uses: actions/checkout@v4
       - id: m
@@ -106,7 +107,8 @@ jobs:
           [ -n "$OURS_NEW" ] && [ ${#UP_NATIVE_SHA} = 40 ] && [ ${#UP_MAIN_SHA} = 40 ]
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import json, os, re
-          w = json.load(open(f"ci/waves/{os.environ['WAVE']}.json"))
+          wave = os.environ["WAVE"]
+          w = json.load(open(f"ci/waves/{wave}.json"))
           alias = {"ours-new": os.environ["OURS_NEW"], "ours-27f5": "27f583adccd7", "ours-cache": os.environ.get("OURS_CACHE", "")}
           up = {"up-native": os.environ["UP_NATIVE_SHA"], "up-main": os.environ["UP_MAIN_SHA"]}
           for j in w:
@@ -116,24 +118,27 @@ jobs:
               for s in "abc":
                   if s == "c" and not j.get("c_server"):
                       continue
-                  j[f"{s}_name"] = j[f"{s}_server"]
+                  j.setdefault(f"{s}_name", j[f"{s}_server"])
                   j[f"{s}_server"] = alias.get(j[f"{s}_server"], j[f"{s}_server"])
           only = [x for x in os.environ.get("ONLY", "").split(",") if x]
           if only:
               w = [j for j in w if j["id"] in only or j["variant"] in only]
           build_run = os.environ["REUSE_BUILDS_RUN"]
           start = os.environ["FIRST_ROUND"]
+          cache_comparison = wave == "s3-cache-20261209"
           if build_run:
               hdfs_replay = start == "1" and all(j["storage"] == "hdfs" for j in w)
               s3_replay = start == "3" and os.environ["ROUNDS"] == "3" and [j["id"] for j in w] == ["three-way-load-s3"]
+              original_replay = (wave == "three-way-20261208" and (hdfs_replay or s3_replay)
+                                 and all(j.get("c_server") == "up-main" for j in w))
               if (not re.fullmatch(r"[1-9][0-9]*", build_run)
-                  or os.environ["WAVE"] != "three-way-20261208" or not w
-                  or not (hdfs_replay or s3_replay)
-                  or any(j.get("c_server") != "up-main" for j in w)
+                  or not w or not (original_replay or (cache_comparison and start == "1"))
                   or not re.fullmatch(r"[0-9a-f]{40}", os.environ["UP_MAIN"])):
-                  raise SystemExit("Replay requires a numeric run ID, a pinned upstream SHA, and the HDFS or third S3 load rotation")
+                  raise SystemExit("Package reuse requires an eligible comparison, a run ID and a pinned upstream SHA")
           elif start != "1":
               raise SystemExit("A partial rotation requires the original build run")
+          elif cache_comparison:
+              raise SystemExit("The S3 cache comparison requires the retained server packages")
           used = sorted({j.get(f"{s}_server", "") for j in w for s in "abc"} & set(up))
           build_ours = any(j.get(f"{s}_server") == "ours-build" for j in w for s in "abc")
           if build_ours and not re.fullmatch(r"[0-9a-f]{40}", os.environ["OURS_BUILD"]):
@@ -146,6 +151,7 @@ jobs:
           print("upbuilds=" + json.dumps([{"name": n, "ref": up[n]} for n in used] or [{"name": "none", "ref": ""}]))
           print("servers=" + json.dumps(alias | up | ({"ours-build": os.environ["OURS_BUILD"]} if build_ours else {})))
           print("trino=" + str(any("trino" in j["workloads"].split() for j in w)).lower())
+          print("observed=" + str(cache_comparison or wave == "three-way-20261208").lower())
           EOF
 
   upstream:
@@ -317,7 +323,7 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Record comparison job identity
-        if: inputs.wave == 'three-way-20261208'
+        if: needs.plan.outputs.observed == 'true'
         env:
           JOB_ID: ${{ matrix.id }}
           MATRIX_ROW: ${{ toJSON(matrix) }}
@@ -362,20 +368,21 @@ jobs:
           OURS_BUILD_REF: ${{ inputs.ours-build-ref }}
           REUSE_BUILDS_RUN: ${{ inputs.reuse-builds-run }}
           UP_MAIN_REF: ${{ inputs.upstream-main-ref }}
-          EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
+          EGRET_FULL_COMPARE: ${{ needs.plan.outputs.observed == 'true' && '1' || '0' }}
           JOB_ID: ${{ matrix.id }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           A="$RUNNER_TEMP/assets"
           if [ "$EGRET_FULL_COMPARE" != 1 ]; then
             bash ci/setup-compare.sh "$A"
             exit
           fi
           O="$RUNNER_TEMP/out/$JOB_ID/provenance"
-          if [ -n "$REUSE_BUILDS_RUN" ]; then
+          if [[ -n "$REUSE_BUILDS_RUN" && " $SERVERS " == *" up-main "* ]]; then
             read -r role commit _ < "$UPSTREAM_DIR/upstream-up-main/REF.txt" || exit 1
             [ "$role" = up-main ] && [ "$commit" = "$UP_MAIN_REF" ] || exit 1
           fi
+          SERVERS=$(printf '%s\n' $SERVERS | sort -u | xargs)
           bash ci/setup-compare.sh "$A" 2>&1 | tee "$O/setup.log"
           for s in $SERVERS; do
             mkdir -p "$O/$s"
@@ -390,7 +397,7 @@ jobs:
           (cd "$RUNNER_TEMP/data/default" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$O/dataset-SHA256SUMS"
           (cd "$A" && find duckdb156 duckdb-upstream -type f -print0 | sort -z | xargs -0 sha256sum) > "$O/extensions-SHA256SUMS"
       - name: Reference answers (in-process DuckDB on the same Parquet files)
-        if: inputs.wave != 'three-way-20261208' || contains(matrix.workloads, 'sf1') || contains(matrix.workloads, 'adbc1') || contains(matrix.workloads, 'cluster')
+        if: needs.plan.outputs.observed != 'true' || inputs.wave == 's3-cache-20261209' && contains(matrix.workloads, 'adbc10') || contains(matrix.workloads, 'sf1') || contains(matrix.workloads, 'adbc1') || contains(matrix.workloads, 'cluster')
         run: |
           OUT="$RUNNER_TEMP/out/${{ matrix.id }}"; mkdir -p "$OUT/ref"
           for sf in sf1 sf10; do
@@ -415,7 +422,7 @@ jobs:
           FIRST_ROUND: ${{ inputs.first-round }}
           WORKLOADS: ${{ matrix.workloads }}
           SMALL_CLASSES: ${{ matrix.small_classes }}
-          EGRET_FULL_COMPARE: ${{ inputs.wave == 'three-way-20261208' && '1' || '0' }}
+          EGRET_FULL_COMPARE: ${{ needs.plan.outputs.observed == 'true' && '1' || '0' }}
         run: |
           nproc; free -g; grep -m1 'model name' /proc/cpuinfo; df -h "$RUNNER_TEMP" | tail -1
           OUT="$RUNNER_TEMP/out/${{ matrix.id }}"; mkdir -p "$OUT"
@@ -440,7 +447,7 @@ jobs:
         with:
           name: ab-${{ matrix.id }}
           path: ${{ runner.temp }}/out/
-          retention-days: ${{ inputs.wave == 'three-way-20261208' && 30 || 14 }}
+          retention-days: ${{ needs.plan.outputs.observed == 'true' && 30 || 14 }}
 
   aggregate:
     needs: [plan, ab]
@@ -502,7 +509,7 @@ jobs:
 
   aggregate-artifacts:
     needs: [plan, ab]
-    if: ${{ !cancelled() && needs.plan.outputs.ours-build == 'true' && (needs.ab.result == 'success' || needs.ab.result == 'failure') }}
+    if: ${{ !cancelled() && needs.plan.outputs.ours-build == 'true' && inputs.wave != 's3-cache-20261209' && (needs.ab.result == 'success' || needs.ab.result == 'failure') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
