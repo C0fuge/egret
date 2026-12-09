@@ -40,5 +40,18 @@
     "rounds": 2,
     "workloads": "load-adbc mixed adbc10 adbcscan",
     "small_classes": "point_orders,point_lineitem,count_filter"
+  },
+  {
+    "variant": "s3-speed-upstream",
+    "storage": "s3",
+    "a_server": "ours-build",
+    "a_name": "speed",
+    "a_flags": "-DresourceProfile=speed",
+    "b_server": "up-main",
+    "b_name": "upstream",
+    "b_flags": "",
+    "rounds": 2,
+    "workloads": "load-adbc adbcscan",
+    "small_classes": "point_orders,point_lineitem,count_filter"
   }
 ]
