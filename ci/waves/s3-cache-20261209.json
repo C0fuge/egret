@@ -27,5 +27,18 @@
     "rounds": 2,
     "workloads": "load-adbc mixed adbc10 adbcscan",
     "small_classes": "point_orders,point_lineitem,count_filter"
+  },
+  {
+    "variant": "s3-default-profiles",
+    "storage": "s3",
+    "a_server": "ours-build",
+    "a_name": "balanced",
+    "a_flags": "-DresourceProfile=balanced",
+    "b_server": "ours-build",
+    "b_name": "speed",
+    "b_flags": "-DresourceProfile=speed",
+    "rounds": 2,
+    "workloads": "load-adbc mixed adbc10 adbcscan",
+    "small_classes": "point_orders,point_lineitem,count_filter"
   }
 ]
